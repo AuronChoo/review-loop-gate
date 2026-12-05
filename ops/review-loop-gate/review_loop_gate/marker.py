@@ -1,7 +1,7 @@
 """The review-state marker that the Codex GitHub app writes into its single PR summary comment.
 
 <!-- codex-review-state:v1 {"commit_sha": ..., "status": ..., "has_any_findings": ..., "has_unresolved_findings": ...} -->
-Keys other than those four are ignored. Pure.
+or the current form, with the same four keys inside a "code_review" object. Other keys are ignored. Pure.
 """
 
 import json
@@ -35,6 +35,10 @@ def parse_review_state(body):
         return None
     if not isinstance(data, dict):
         return None
+    if "commit_sha" not in data and "status" not in data:
+        data = data.get("code_review")
+        if not isinstance(data, dict):
+            return None
     sha, status = data.get("commit_sha"), data.get("status")
     if not isinstance(sha, str) or not isinstance(status, str):
         return None
