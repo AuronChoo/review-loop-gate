@@ -14,6 +14,8 @@
 |---|---|
 | `.github/workflows/review-loop-gate.yml` | 可复用 workflow（仅 `workflow_call`） |
 | `examples/caller.yml` | 调用方示例 |
+| `.github/workflows/review-loop-sweep.yml` | 定时兜底 sweep（仅 `workflow_call`，见下文） |
+| `examples/sweep-caller.yml` | sweep 调用方示例（`schedule` + `workflow_dispatch`） |
 | `SECURITY.md` | 威胁模型、必要条件、剩余风险 |
 | `DESENSE-SCAN.txt` | 本目录的去敏扫描记录（不含内部名称；完整私有记录在上一层） |
 
@@ -70,6 +72,39 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 - 请求头：`Content-Type: application/json`、`User-Agent`、`X-Review-Loop-Event-Id`、`X-Review-Loop-Timestamp`／`X-Review-Loop-Signature`（与信封相同），以及 `Authorization: Bearer <REVIEW_LOOP_WEBHOOK_KEY>`：适用于用自己生成的 webhook secret 鉴权、且只把正文交给处理方的接收端。签名密钥与 webhook key 是两把不同的密钥；签名密钥从不出现在任何头或正文里，用 webhook key 验签必然失败。
 - 接收端校验：`REVIEW_LOOP_SIGNING_KEY=<key> python3 run_gate.py verify --envelope --body <原始正文文件>`，只打印原因码，`ok` 才 exit 0。原因码闭集：`ok`、`missing_key`、`bad_body`、`missing_timestamp`、`missing_signature`、`bad_timestamp`、`expired`、`bad_signature`、`bad_envelope`。非 UTF-8、坏 JSON、重复键、多余键、schema 不对、payload 不是字符串都是 `bad_envelope`；时间戳与当前时间相差超过 300 秒（`abs(now - timestamp) > 300`）是 `expired`；签名用常数时间比较。通过后再按 `event_id` 去重。
 - gate 代码的 `deliver` 对每个 POST 签名；设置了 webhook 却没有签名密钥（`unsigned_refused`）、没有 webhook key（`unauthenticated_refused`）或两把 key 相同（`keys_not_distinct`）时，在任何网络调用之前拒绝发送（job 失败）。所有请求都不跟随 HTTP 重定向：3xx 按失败处理，`Authorization` 不会被带到别的主机。接收端应直接调用 gate 代码的校验（`run_gate.py verify --envelope` 或 `signature.unwrap()`），不要自行实现。
+
+## 定时兜底 sweep
+
+事件驱动的 gate 只在 PR 事件发生时判断。下面这些情况没有任何事件会再来，PR 就会停住，所以另有一个定时 sweep：调用方用 `schedule`（建议每 1–2 小时）与 `workflow_dispatch` 调用 `review-loop-sweep.yml`。它列出所有 open PR，每个 PR 每次运行最多发一个带签名的事件（与 gate 同一信封、同一签名、同三个具名 secret）。
+
+先补发：gate 对当前 head 会通知、但 head 上没有它的去重记录（例如 Codex 先完成、CI 后完成，或上次投递失败），sweep 用同一 `event_id` 补发 gate 的 `review-loop-webhook.v1` 正文；接收端按 `event_id` 去重。
+
+否则按下表规划一个 `review-loop-sweep.v1` 事件（`kind: "sweep"`，`type` 为下表之一，`audience` 为 `owner`／`supervisor`／`escalate`）：
+
+| type | 条件（非 draft，除 `draft_idle`） | audience | 次数 |
+|---|---|---|---|
+| `codex_request` | 当前 head 没有 Codex 审查，距 head 提交或最近一次 `@codex review` 超过 `codex_wait_minutes`；或 Codex 状态卡住／失败 | owner（请 owner 在 PR 上留言 `@codex review`） | 每个 head 一次 |
+| `codex_unresponsive` | 已发过 `codex_request`，再过 `codex_wait_minutes` 仍没审完 | owner | 提醒 |
+| `findings_unaddressed` | Codex 审完当前 head、有未解决发现，超过 `findings_hours` | owner | 提醒 |
+| `round_cap_reached` | 已到轮数上限、有未解决发现但没有 P1 | owner（按 owner-accepted 收尾） | 提醒 |
+| `ci_red_stale`／`ci_stuck` | Codex 审完后 CI 红超过 `ci_red_hours`／没有结果超过 `ci_stuck_hours` | owner | 提醒 |
+| `merge_conflict` | 审完、CI 绿，但 PR 合不进 base，超过 `conflict_hours` | owner | 提醒 |
+| `ready_unmerged` | 审完、无未解决发现、CI 绿或无 CI，超过 `ready_hours`，等级不在 `approval_tiers` | owner | 提醒 |
+| `draft_idle` | draft 超过 `draft_hours` 没有更新 | owner | 提醒 |
+| `round_cap_p1` | 已到上限，还有未解决的 Codex P1（任何一轮） | escalate | 每个 head 一次 |
+| `round_cap_new_head` | 已到上限又推了新 head、等着再审（sweep 不会再请 Codex） | escalate | 每个 head 一次 |
+| `over_round_cap` | Codex 审过的不同 commit 数超过上限 | escalate | 每个 head 一次 |
+| `approval_needed` | 同 `ready_unmerged`，但等级在 `approval_tiers` | escalate | 每个 head 一次 |
+| `owner_unresponsive` | 某类提醒已发满 `max_reminders` 次，再过 `remind_every_hours` 仍没变化 | supervisor | 每个 head 每类一次 |
+
+- 提醒：同一 head 同一类最多 `max_reminders` 次，间隔至少 `remind_every_hours`；之后只给 `supervisor` 发一次 `owner_unresponsive`（未设 `supervisor` 就不发）。只有 `escalate` 的四类会请人决定。
+- 轮数：Codex 审完的不同 commit 数（Codex 的 PR review、`Reviewed commit` 回执、已完成的状态标记；短 SHA 按前缀合并）。上限 L0=1、L1=2、L2=3、L3=3。等级：PR 标签 `risk:Lx` 决定基准（可以调低），没有标签时用 `default_tier`；PR 正文的 `risk_tier: Lx` 只能调高；改动 `.github/workflows/` 一律 L3。未解决的 P1：Codex 开的、还没 resolve 的 P1 review thread（任何一轮都算，经 GraphQL 读取），加上当前 head 上 Codex review 正文里的 P1 标记；thread 读不到时，Codex 所有轮次的行内 P1 都算（宁可升级，不让 owner 直接收尾）。只认 Codex 自己写的内容。
+- 去重与上限：每发出一个事件（POST 2xx 之后）在 PR head 写一个 commit status，context 为 `review-loop/sweep-<slot>`，description 为 `event_id`。新 head 从零开始。`event_id` 由 repo、PR、head、slot、第几次决定，两个并发运行算出同一个 id，接收端去重。gate 的 CI 判断忽略 `review-loop/` 开头的 status。
+- 不会成环：sweep 只读 PR、只写 commit status；commit status 不会触发调用方的 workflow；sweep 自己从不留言、不重新触发 Codex 或 CI。
+- 阈值（`thresholds` 输入，`key=整数` 逗号分隔，越界即失败）：`codex_wait_minutes=45`、`findings_hours=3`、`ci_red_hours=3`、`ci_stuck_hours=6`、`conflict_hours=6`、`ready_hours=4`、`draft_hours=48`、`remind_every_hours=12`、`max_reminders=2`、`max_events=20`（每次运行最多发几个，其余下次）。
+- 权限与 gate 相同，唯一写权限是 `statuses: write`。Plan 一步不拿任何 webhook secret；Deliver 一步投递前再读一次 PR，head 变了或 PR 关了就不发。单个 PR 读取或投递出错只记一笔，不影响其他 PR（job 最后标红）。「head 推上来的时间」取 commit 的 committer 时间与该 head 第一个 check run 开始时间中较晚者（rebase 或 cherry-pick 会保留旧的 committer 时间）。
+- `own_workflows` 默认 `Review Loop,Review Loop Sweep`：gate 与 sweep 两个 workflow 都不算 CI。gate 的默认值同步改成这两个名字；只升 sweep、不升 gate 的调用方，在没有其他 CI 的 repo 上会一直是 `ci_pending`，所以两者要一起升。
+- 本地试跑：`GITHUB_REPOSITORY=<owner/name> GH_TOKEN=<只读 token> REVIEW_LOOP_OWNER=<OWNER_SLUG> python3 run_gate.py sweep-plan --out plan.json`，只读，不发任何东西。
 
 ## 仓库设置
 

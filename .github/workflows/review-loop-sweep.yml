@@ -1,0 +1,168 @@
+name: Review Loop Sweep
+
+# Scheduled fallback for the event-driven gate. Called from a caller's schedule / workflow_dispatch.
+# It lists open PRs, replays any gate notification that never went out, and plans at most one signed
+# event per PR for the cases no GitHub event will ever announce (Codex never ran or stalled, findings
+# left alone, CI stuck, drafts or ready PRs left idle, round cap or approval tier reached).
+# Read-only on PRs; the only write is a commit status on the PR head ("review-loop/sweep-<slot>") that
+# records what was sent, so every event is at most once per attempt and the reminders stay bounded.
+
+on:
+  workflow_call:
+    inputs:
+      gate_repository:
+        description: owner/name of the repository that holds the gate code. The caller's github.token must be able to read it.
+        type: string
+        required: true
+      gate_ref:
+        description: Full commit SHA of gate_repository to run.
+        type: string
+        required: true
+      owner:
+        description: Slug of the owner bot, matching ^[a-z][a-z0-9-]{0,31}$.
+        type: string
+        required: true
+      cc:
+        description: Comma-separated slugs copied on owner events.
+        type: string
+        default: ""
+      supervisor:
+        description: Slug that receives owner_unresponsive after the last reminder. Empty means none.
+        type: string
+        default: ""
+      approval_tiers:
+        description: Comma-separated risk tiers (L0..L3) whose ready PRs escalate for approval instead of reminding the owner. Empty means none.
+        type: string
+        default: L2,L3
+      default_tier:
+        description: Risk tier for a PR without a risk label or a risk_tier line in its body (workflow files are always L3).
+        type: string
+        default: L2
+      thresholds:
+        description: Optional overrides, key=int pairs separated by commas (see README).
+        type: string
+        default: ""
+      own_workflows:
+        description: Comma-separated workflow names of the review loop itself; never counted as CI.
+        type: string
+        default: Review Loop,Review Loop Sweep
+      dry_run:
+        description: Plan only; post nothing and write nothing.
+        type: boolean
+        default: false
+    secrets:
+      REVIEW_LOOP_WEBHOOK:
+        description: Receiver URL. Missing means "plan and skip".
+        required: false
+      REVIEW_LOOP_WEBHOOK_KEY:
+        description: 'The receiver''s own webhook secret, sent only as "Authorization: Bearer".'
+        required: false
+      REVIEW_LOOP_SIGNING_KEY:
+        description: HMAC-SHA256 key for the signed envelope. Never sent as a header value.
+        required: false
+
+permissions: {}
+
+jobs:
+  review-loop-sweep:
+    name: review-loop-sweep
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      issues: read
+      checks: read
+      statuses: write
+    concurrency:
+      group: review-loop-sweep-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Fetch the pinned gate code
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_REPOSITORY: ${{ inputs.gate_repository }}
+          GATE_REF: ${{ inputs.gate_ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$GATE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "review-loop-sweep: gate_repository must be owner/name" >&2
+            exit 1
+          fi
+          if ! [[ "$GATE_REF" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "review-loop-sweep: gate_ref must be a full lowercase commit SHA" >&2
+            exit 1
+          fi
+
+          askpass="$RUNNER_TEMP/review-loop-askpass.sh"
+          cleanup() {
+            rm -f "$askpass"
+          }
+          trap cleanup EXIT
+          cat >"$askpass" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' x-access-token ;;
+            *Password*) printf '%s\n' "$GH_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod 700 "$askpass"
+
+          git init -q gate
+          git -C gate remote add origin "https://github.com/${GATE_REPOSITORY}.git"
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git -C gate -c credential.helper= fetch -q --depth=1 --no-tags --no-recurse-submodules origin "$GATE_REF"
+          unset GH_TOKEN
+          rm -f "$askpass"
+          git -C gate checkout -q --detach FETCH_HEAD
+          test "$(git -C gate rev-parse HEAD)" = "$GATE_REF"
+          if git -C gate config --local --get-regexp '(^credential\.|\.extraheader$)' >/dev/null; then
+            echo "credential material persisted in gate repository config" >&2
+            exit 1
+          fi
+
+      - name: Plan (read-only, no webhook secret in this step)
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_LOOP_OWNER: ${{ inputs.owner }}
+          REVIEW_LOOP_CC: ${{ inputs.cc }}
+          REVIEW_LOOP_SUPERVISOR: ${{ inputs.supervisor }}
+          REVIEW_LOOP_APPROVAL_TIERS: ${{ inputs.approval_tiers }}
+          REVIEW_LOOP_DEFAULT_TIER: ${{ inputs.default_tier }}
+          REVIEW_LOOP_THRESHOLDS: ${{ inputs.thresholds }}
+          REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
+        run: /usr/bin/python3 -I -S -B gate/ops/review-loop-gate/run_gate.py sweep-plan --out "$RUNNER_TEMP/review-loop-sweep-plan.json"
+
+      - name: Deliver (signed POST, then record the event_id on the PR head)
+        if: ${{ !cancelled() && !inputs.dry_run && steps.plan.outputs.count != '0' && steps.plan.outputs.count != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_WEBHOOK: ${{ secrets.REVIEW_LOOP_WEBHOOK != '' }}
+          HAS_SIGNING_KEY: ${{ secrets.REVIEW_LOOP_SIGNING_KEY != '' }}
+          HAS_WEBHOOK_KEY: ${{ secrets.REVIEW_LOOP_WEBHOOK_KEY != '' }}
+          REVIEW_LOOP_WEBHOOK: ${{ secrets.REVIEW_LOOP_WEBHOOK }}
+          REVIEW_LOOP_WEBHOOK_KEY: ${{ secrets.REVIEW_LOOP_WEBHOOK_KEY }}
+          REVIEW_LOOP_SIGNING_KEY: ${{ secrets.REVIEW_LOOP_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_WEBHOOK" != "true" ]; then
+            echo "review-loop-sweep: REVIEW_LOOP_WEBHOOK is not set; nothing posted"
+            exit 0
+          fi
+          if [ "$HAS_SIGNING_KEY" != "true" ]; then
+            echo "review-loop-sweep: REVIEW_LOOP_SIGNING_KEY is required; refusing an unsigned POST" >&2
+            exit 1
+          fi
+          if [ "$HAS_WEBHOOK_KEY" != "true" ]; then
+            echo "review-loop-sweep: REVIEW_LOOP_WEBHOOK_KEY is required; refusing an unauthenticated POST" >&2
+            exit 1
+          fi
+          /usr/bin/python3 -I -S -B gate/ops/review-loop-gate/run_gate.py sweep-deliver --in "$RUNNER_TEMP/review-loop-sweep-plan.json"

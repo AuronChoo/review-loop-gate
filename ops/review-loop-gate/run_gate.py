@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -14,6 +15,8 @@ from review_loop_gate.deliver import DeliveryError, deliver
 from review_loop_gate.github_facts import ApiError, gather_facts
 from review_loop_gate.payload import build_payload
 from review_loop_gate.signature import unwrap, verify
+from review_loop_gate import sweep
+from review_loop_gate.sweep_facts import gather_pr, open_prs
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 API_TIMEOUT_SECONDS = 20
@@ -148,6 +151,132 @@ def cmd_deliver(args, env, http):
     return 0
 
 
+def _sweep_config(env):
+    return sweep.Config(
+        (env.get("REVIEW_LOOP_OWNER") or "").strip(),
+        _cc(env.get("REVIEW_LOOP_CC")),
+        supervisor=(env.get("REVIEW_LOOP_SUPERVISOR") or "").strip(),
+        approval_tiers=env.get("REVIEW_LOOP_APPROVAL_TIERS", "L2,L3"),
+        default_tier=env.get("REVIEW_LOOP_DEFAULT_TIER") or "L2",
+        thresholds=env.get("REVIEW_LOOP_THRESHOLDS") or "",
+    )
+
+
+def _now(env, clock):
+    raw = env.get("REVIEW_LOOP_NOW")
+    if raw:
+        if not raw.isdigit():
+            raise sweep.ConfigError("REVIEW_LOOP_NOW must be Unix seconds")
+        return int(raw)
+    return int(clock())
+
+
+def cmd_sweep_plan(args, env, http, clock):
+    """Read-only: list open PRs, replay the gate decision, plan at most one sweep event per PR."""
+    repo = env.get("GITHUB_REPOSITORY")
+    cfg = _sweep_config(env)
+    now = _now(env, clock)
+    own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
+    gh = GitHub(env, http)
+    numbers, dropped = open_prs(gh.get, repo)
+    items, rows, errors = [], [], 0
+    for pr in numbers:
+        try:
+            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post)
+        except ApiError as exc:
+            errors += 1
+            rows.append((pr, "-", "read_failed", str(exc)))
+            continue
+        except Exception as exc:  # one malformed PR must not stop the sweep of the others
+            errors += 1
+            rows.append((pr, "-", "read_failed", type(exc).__name__))
+            continue
+        facts["tier"] = sweep.tier_of(facts, cfg.default_tier)
+        head = (facts.get("head_sha") or "")[:12]
+        rec = decide(facts, cfg.owner, cfg.cc)
+        if rec["decision"] in model.NOTIFY_DECISIONS:
+            payload = build_payload(rec)
+            if payload["event_id"] not in (facts.get("gate_sent") or []):
+                items.append({"mode": "gate", "rec": rec, "payload": payload})
+                rows.append((pr, head, "gate_replay", rec["reason"]))
+                continue
+        planned = sweep.plan_pr(facts, now, cfg, repo)
+        if planned is None:
+            rows.append((pr, head, "none", rec["reason"]))
+            continue
+        slot, event = planned
+        items.append({"mode": "sweep", "context": sweep.context_for(slot), "payload": event})
+        rows.append((pr, head, event["type"], event["audience"]))
+    capped = items[: cfg.t["max_events"]]
+    out = {
+        "schema": "review-loop-sweep-plan.v1",
+        "repo": repo,
+        "now": now,
+        "items": capped,
+        "deferred": len(items) - len(capped),
+        "dropped_prs": dropped,
+        "read_errors": errors,
+    }
+    with open(args.out, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, sort_keys=True)
+    _append(env.get("GITHUB_OUTPUT"), "count=%d\n" % len(capped))
+    lines = ["| PR | head | sweep | why |", "|---|---|---|---|"]
+    lines += ["| #%s | `%s` | `%s` | `%s` |" % row for row in rows]
+    _append(env.get("GITHUB_STEP_SUMMARY"), "\n".join(lines) + "\n")
+    for row in rows:
+        print("review-loop-sweep: pr=%s head=%s plan=%s why=%s" % row)
+    print(
+        "review-loop-sweep: planned=%d deferred=%d dropped_prs=%d read_errors=%d"
+        % (len(capped), out["deferred"], dropped, errors)
+    )
+    return 1 if errors else 0
+
+
+def cmd_sweep_deliver(args, env, http):
+    with open(args.infile, encoding="utf-8") as fh:
+        plan = json.load(fh)
+    gh = GitHub(env, http)
+    failed = 0
+    for item in plan.get("items") or []:
+        payload = item["payload"]
+        if item.get("mode") == "gate":
+            rec, context = item["rec"], None
+        elif item.get("mode") == "sweep" and payload.get("schema") == sweep.SCHEMA:
+            rec = {"repo": payload["repo"], "pr": payload["pr"], "head_sha": payload["head_sha"], "decision": "sweep"}
+            context = item["context"]
+            if not isinstance(context, str) or not context.startswith(sweep.CONTEXT_PREFIX):
+                failed += 1
+                print("review-loop-sweep: refused item with a foreign context")
+                continue
+        else:
+            failed += 1
+            print("review-loop-sweep: refused unknown plan item")
+            continue
+        try:
+            out = deliver(
+                rec,
+                payload,
+                env.get("REVIEW_LOOP_WEBHOOK") or "",
+                gh.get,
+                gh.post,
+                lambda url, body, headers: http("POST", url, headers, body)[0],
+                signing_key=env.get("REVIEW_LOOP_SIGNING_KEY") or "",
+                webhook_key=env.get("REVIEW_LOOP_WEBHOOK_KEY") or "",
+                context=context,
+            )
+        except DeliveryError as exc:
+            failed += 1
+            print("review-loop-sweep: delivery failed: %s (event_id=%s)" % (exc, payload["event_id"]))
+            continue
+        except Exception as exc:  # keep delivering the other items; class name only, never the message
+            failed += 1
+            print("review-loop-sweep: delivery failed: %s (event_id=%s)" % (type(exc).__name__, payload.get("event_id")))
+            continue
+        print("review-loop-sweep: %s event_id=%s" % (out["outcome"], out["event_id"]))
+        _append(env.get("GITHUB_STEP_SUMMARY"), "- `%s` `%s`\n" % (out["event_id"], out["outcome"]))
+    return 1 if failed else 0
+
+
 def cmd_verify(args, env):
     with open(args.body, "rb") as fh:
         body = fh.read()
@@ -165,7 +294,7 @@ def cmd_verify(args, env):
     return 0 if reason == "ok" else 1
 
 
-def main(argv=None, env=None, http=None):
+def main(argv=None, env=None, http=None, clock=None):
     parser = argparse.ArgumentParser(prog="run_gate.py")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("decide").add_argument("--out", required=True)
@@ -175,6 +304,8 @@ def main(argv=None, env=None, http=None):
     ver.add_argument("--timestamp")
     ver.add_argument("--signature")
     ver.add_argument("--envelope", action="store_true")
+    sub.add_parser("sweep-plan").add_argument("--out", required=True)
+    sub.add_parser("sweep-deliver").add_argument("--in", dest="infile", required=True)
     args = parser.parse_args(argv)
     if args.cmd == "verify" and args.envelope and (args.timestamp is not None or args.signature is not None):
         parser.error("--envelope carries its own timestamp and signature")
@@ -185,10 +316,17 @@ def main(argv=None, env=None, http=None):
     try:
         if args.cmd == "decide":
             return cmd_decide(args, env, http)
+        if args.cmd == "sweep-plan":
+            return cmd_sweep_plan(args, env, http, clock or time.time)
+        if args.cmd == "sweep-deliver":
+            return cmd_sweep_deliver(args, env, http)
         return cmd_deliver(args, env, http)
     except ApiError as exc:
         print("review-loop: GitHub API read failed: %s" % exc)
         return 1
+    except sweep.ConfigError as exc:
+        print("review-loop-sweep: bad configuration: %s" % exc)
+        return 2
 
 
 if __name__ == "__main__":

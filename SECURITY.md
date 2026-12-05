@@ -10,6 +10,8 @@
 | 鉴权头泄漏 | `Authorization: Bearer` 只携带接收端自己的 webhook key（`REVIEW_LOOP_WEBHOOK_KEY`），只发往 HTTPS 接收端，且所有请求都不跟随重定向（3xx 按失败处理），webhook key 与 GitHub token 不会被带到别的主机；签名密钥从不出现在任何头或正文里，所以看得到请求头的一方无法伪造签名。gate 的错误与日志只含闭集代码、异常类名、HTTP 状态码，从不含任一密钥、`Authorization` 值或接收端地址。 |
 | 提前通知 | 没有任何 check／status、没有其他 active workflow（只排除 Dependabot 托管的）、且 PR 未改动 `.github/workflows/` 时才按「无 CI」通知；workflow 列表或 PR 文件读不到时跳过（fail closed）。 |
 | 架构泄露 | 公开内容只有 workflow 骨架、签名方案和 gate 入口路径约定；判断逻辑、接收端、组织与成员名称不在本 repo。 |
+| sweep 成环或刷屏 | sweep 只读 PR、只写 commit status（不触发 workflow），从不留言或重触发 Codex／CI；每个 head 每类事件有次数上限，`escalate` 与 `codex_request` 每个 head 一次；每次运行最多 `max_events` 个。 |
+| PR 内容伪造 sweep 输入 | Codex 状态标记、回执与 P1 只认 `chatgpt-codex-connector[bot]` 写的内容；其他人能影响的只有「最近一次 `@codex review` 的时间」（只会推迟 `codex_request`）；等级只能用标签调低（加标签需要 repo 写权限），正文只能调高，改动 `.github/workflows/` 的 PR 一律 L3。 |
 | 供应链：所有者账号被盗 | 已钉住的 SHA 不变，攻击者无法改动现有调用方实际运行的模板；但可诱导调用方升级到恶意 SHA。缓解：账号开启 2FA／passkey，升级必须审 diff。 |
 
 ## 必要条件
@@ -26,6 +28,8 @@
 - 供应链：所有者账号被盗时，新 commit 不会影响已钉住的调用方，但升级环节可被利用；调用方的 `statuses: write` 与 secret 的暴露面以调用方实际运行的 SHA 为界。
 - 接收端平台：平台持有 webhook key，能看到 `Authorization`，但看不到签名密钥，因此无法伪造签名；签名密钥只在调用方 secret 与接收端校验处。
 - 外部 CI：CI 只由外部 app 提供（只发 status／check、没有 Actions workflow）的 repo，在该 app 首次回报前会被当作「无 CI」提前通知一次；之后同一 head 的失败或通过仍会通知（`event_id` 含 CI 状态）。
+- sweep 的提醒在 owner 与 supervisor 都不处理时会停在上限，不再发送；之后只有 head 变化才会重新开始。
+- sweep 依赖 GitHub 的定时触发，可能延迟；repo 长期无活动时 GitHub 会停用定时 workflow。
 - `actions: read` 让 job 能读调用方 repo 的 workflow 列表与运行记录（只读）。
 
 ## 报告问题

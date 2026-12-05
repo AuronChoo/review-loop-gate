@@ -1,0 +1,344 @@
+"""Scheduled sweep: plan at most one signed event per open PR that the event-driven gate cannot move. Pure.
+
+Input is one facts dict per open PR (sweep_facts.gather_pr), the time, and a Config. The ledger in the
+facts is the set of earlier sweep events on the PR head: commit statuses with context
+"review-loop/sweep-<slot>", state "success", created_at = when it was sent. A new head starts an empty
+ledger, so every limit below is per head.
+
+Audiences: "owner" (the owner bot and cc), "supervisor" (the dispatcher bot, when an owner bot stays
+silent), "escalate" (the human approver; only the round cap and approval tiers go there).
+"""
+
+import hashlib
+import re
+
+from . import model
+from .marker import FULL_SHA_RE, sha_eq
+
+SCHEMA = "review-loop-sweep.v1"
+SOURCE = "github-action-review-loop-sweep"
+CONTEXT_PREFIX = model.STATUS_CONTEXT_PREFIX + "sweep-"
+EVENT_ID_RE = re.compile(r"\A[A-Za-z0-9._:-]{1,96}\Z")
+
+OWNER = "owner"
+SUPERVISOR = "supervisor"
+ESCALATE = "escalate"
+
+ONCE = "once"
+REMIND = "remind"
+
+# type -> (audience, policy). ONCE: at most one event per head. REMIND: up to max_reminders per head,
+# spaced remind_every_hours apart; after the last one, one owner_unresponsive goes to the supervisor.
+TYPES = {
+    "codex_request": (OWNER, ONCE),
+    "codex_unresponsive": (OWNER, REMIND),
+    "findings_unaddressed": (OWNER, REMIND),
+    "round_cap_reached": (OWNER, REMIND),
+    "ci_red_stale": (OWNER, REMIND),
+    "ci_stuck": (OWNER, REMIND),
+    "merge_conflict": (OWNER, REMIND),
+    "draft_idle": (OWNER, REMIND),
+    "ready_unmerged": (OWNER, REMIND),
+    "round_cap_p1": (ESCALATE, ONCE),
+    "round_cap_new_head": (ESCALATE, ONCE),
+    "over_round_cap": (ESCALATE, ONCE),
+    "approval_needed": (ESCALATE, ONCE),
+    "owner_unresponsive": (SUPERVISOR, ONCE),
+}
+
+SUMMARY = {
+    "codex_request": "no Codex review on the live head; post a comment '@codex review' on the PR",
+    "codex_unresponsive": "Codex was asked once by the sweep and still has not finished the live head",
+    "findings_unaddressed": "Codex has unresolved findings on the live head; fix them or reply on each",
+    "round_cap_reached": "round cap reached with no P1 open; record the rest as owner-accepted and land",
+    "ci_red_stale": "CI is still red on the live head",
+    "ci_stuck": "CI has no final result on the live head",
+    "merge_conflict": "the PR does not merge cleanly into its base",
+    "draft_idle": "draft PR with no activity",
+    "ready_unmerged": "Codex done, no unresolved findings, CI green or absent; merge it or say why not",
+    "round_cap_p1": "round cap reached and a Codex P1 is still unresolved; needs a human decision",
+    "round_cap_new_head": "round cap reached and a new head waits for review; another round needs approval",
+    "over_round_cap": "Codex reviewed more heads than the round cap allows",
+    "approval_needed": "ready to merge, but its risk tier needs human approval",
+    "owner_unresponsive": "the owner bot did not act on the last reminders",
+}
+
+ROUND_CAPS = {0: 1, 1: 2, 2: 3, 3: 3}
+FAILED_MARKER_STATUSES = frozenset({"failed", "error", "errored", "cancelled", "canceled"})
+
+DEFAULTS = {
+    "codex_wait_minutes": 45,
+    "findings_hours": 3,
+    "ci_red_hours": 3,
+    "ci_stuck_hours": 6,
+    "conflict_hours": 6,
+    "ready_hours": 4,
+    "draft_hours": 48,
+    "remind_every_hours": 12,
+    "max_reminders": 2,
+    "max_events": 20,
+}
+LIMITS = {
+    "codex_wait_minutes": (10, 1440),
+    "findings_hours": (1, 168),
+    "ci_red_hours": (1, 168),
+    "ci_stuck_hours": (1, 168),
+    "conflict_hours": (1, 168),
+    "ready_hours": (1, 168),
+    "draft_hours": (1, 2160),
+    "remind_every_hours": (1, 168),
+    "max_reminders": (1, 10),
+    "max_events": (1, 100),
+}
+
+_TIER_RE = re.compile(r"\AL([0-3])\Z")
+_LABEL_TIER_RE = re.compile(r"\Arisk[ :/_-]?L([0-3])\Z", re.IGNORECASE)
+_BODY_TIER_RE = re.compile(r"^[ \t>*-]*`?risk_tier`?[ \t]*[:=][ \t]*`?L([0-3])\b", re.IGNORECASE | re.MULTILINE)
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def _slug(value):
+    return isinstance(value, str) and model.SLUG_RE.match(value) is not None
+
+
+def parse_tier(value):
+    m = _TIER_RE.match(value.strip()) if isinstance(value, str) else None
+    if m is None:
+        raise ConfigError("tier must be L0..L3")
+    return int(m.group(1))
+
+
+def parse_tiers(value):
+    text = (value or "").strip()
+    return frozenset(parse_tier(part) for part in text.split(",")) if text else frozenset()
+
+
+def parse_thresholds(value):
+    """'key=int,key=int' over DEFAULTS keys only; unknown keys, bad numbers and out-of-range values fail."""
+    out = dict(DEFAULTS)
+    text = (value or "").strip()
+    if not text:
+        return out
+    for part in text.split(","):
+        key, sep, raw = part.partition("=")
+        key, raw = key.strip(), raw.strip()
+        if not sep or key not in DEFAULTS or not re.match(r"\A[0-9]{1,5}\Z", raw):
+            raise ConfigError("bad threshold entry")
+        low, high = LIMITS[key]
+        if not low <= int(raw) <= high:
+            raise ConfigError("threshold %s out of range" % key)
+        out[key] = int(raw)
+    return out
+
+
+class Config(object):
+    def __init__(self, owner, cc=(), supervisor="", approval_tiers="L2,L3", default_tier="L2", thresholds=""):
+        cc = list(cc or ())
+        if not _slug(owner) or not all(_slug(c) for c in cc):
+            raise ConfigError("owner and cc must be slugs")
+        if supervisor and not _slug(supervisor):
+            raise ConfigError("supervisor must be a slug")
+        self.owner = owner
+        self.cc = cc
+        self.supervisor = supervisor or None
+        self.approval_tiers = parse_tiers(approval_tiers)
+        self.default_tier = parse_tier(default_tier)
+        self.t = parse_thresholds(thresholds)
+
+
+def tier_of(facts, default_tier):
+    """A 'risk:Lx' label sets the tier (lower included); a 'risk_tier: Lx' body line can only raise it;
+    any workflow file makes it L3. Without a label the caller's default_tier is the base."""
+    labels = []
+    for name in facts.get("labels") or []:
+        m = _LABEL_TIER_RE.match(name) if isinstance(name, str) else None
+        if m:
+            labels.append(int(m.group(1)))
+    tiers = [max(labels) if labels else default_tier]
+    body = facts.get("body")
+    if isinstance(body, str):
+        tiers.extend(int(m.group(1)) for m in _BODY_TIER_RE.finditer(body))
+    if any(isinstance(f, str) and f.startswith(".github/workflows/") for f in facts.get("files") or []):
+        tiers.append(3)
+    return max(tiers)
+
+
+def rounds_of(reviewed):
+    """Distinct reviewed commits; two SHAs that sha_eq() are one round."""
+    seen = []
+    for sha in reviewed or []:
+        if isinstance(sha, str) and not any(sha_eq(sha, s) for s in seen):
+            seen.append(sha.lower())
+    return len(seen)
+
+
+def _age(now, ts):
+    return None if not isinstance(ts, (int, float)) else max(0, int(now - ts))
+
+
+def classify(f, now, cfg):
+    """Candidate (type, age_seconds) pairs in priority order, before the ledger is applied."""
+    head = f.get("head_sha")
+    if f.get("pr_state") != "open" or f.get("from_fork") is not False:
+        return []
+    if not isinstance(head, str) or not FULL_SHA_RE.match(head.lower()):
+        return []
+    t = cfg.t
+    hour = 3600
+    if f.get("draft") is not False:
+        age = _age(now, f.get("updated_at"))
+        return [("draft_idle", age)] if age is not None and age >= t["draft_hours"] * hour else []
+
+    tier = f["tier"]
+    cap = ROUND_CAPS[tier]
+    rounds = rounds_of(f.get("reviewed"))
+    out = []
+    if rounds > cap:
+        out.append(("over_round_cap", 0))
+
+    marker = f.get("marker")
+    on_head = isinstance(marker, dict) and sha_eq(marker.get("commit_sha"), head)
+    status = marker.get("status") if on_head else None
+    reviewed_head = any(sha_eq(s, head) for s in f.get("reviewed") or [])
+    in_progress = on_head and status != "completed" and status not in FAILED_MARKER_STATUSES
+    done = (on_head and status == "completed") or (reviewed_head and not in_progress)
+
+    if not done:
+        if in_progress:
+            since = f.get("marker_updated_at")
+        elif on_head and status in FAILED_MARKER_STATUSES:
+            since = 0
+        else:
+            known = [x for x in (f.get("head_pushed_at"), f.get("requested_at")) if isinstance(x, (int, float))]
+            since = max(known) if known else None
+        age = _age(now, since)
+        if age is None or age < t["codex_wait_minutes"] * 60:
+            return out
+        if rounds >= cap:
+            out.append(("round_cap_new_head", age))
+        else:
+            out.append(("codex_request", age))
+            out.append(("codex_unresponsive", age))
+        return out
+
+    if rounds > cap:
+        return out
+    done_at = f.get("marker_updated_at") if on_head else f.get("head_pushed_at")
+    age = _age(now, done_at)
+    if age is None:
+        return out
+    flags = {k: marker.get(k) for k in ("has_any_findings", "has_unresolved_findings")} if on_head else {}
+    if flags.get("has_unresolved_findings") is True:
+        if rounds >= cap:
+            out.append(("round_cap_p1", age) if (f.get("p1_open") or 0) > 0 else ("round_cap_reached", age))
+        elif age >= t["findings_hours"] * hour:
+            out.append(("findings_unaddressed", age))
+        return out
+    ci = f.get("ci")
+    if ci == model.CI_RED:
+        if age >= t["ci_red_hours"] * hour:
+            out.append(("ci_red_stale", age))
+        return out
+    if ci not in (model.CI_GREEN, model.CI_NONE):
+        if age >= t["ci_stuck_hours"] * hour:
+            out.append(("ci_stuck", age))
+        return out
+    if f.get("mergeable") is False:
+        if age >= t["conflict_hours"] * hour:
+            out.append(("merge_conflict", age))
+        return out
+    if age >= t["ready_hours"] * hour:
+        out.append(("approval_needed", age) if tier in cfg.approval_tiers else ("ready_unmerged", age))
+    return out
+
+
+def _sent(ledger, slot):
+    return sorted(x for x in (ledger or {}).get(slot) or [] if isinstance(x, (int, float)))
+
+
+def _gate(kind, ledger, now, cfg):
+    """(slot, attempt) to send for this candidate type, or None when the ledger forbids it."""
+    _audience, policy = TYPES[kind]
+    sent = _sent(ledger, kind)
+    if kind == "codex_unresponsive":
+        asked = _sent(ledger, "codex_request")
+        if not asked or now - asked[-1] < cfg.t["codex_wait_minutes"] * 60:
+            return None
+    if policy == ONCE:
+        return None if sent else (kind, 0)
+    if not sent:
+        return (kind, 0)
+    if now - sent[-1] < cfg.t["remind_every_hours"] * 3600:
+        return None
+    if len(sent) < cfg.t["max_reminders"]:
+        return (kind, len(sent))
+    slot = "owner_unresponsive." + kind
+    if cfg.supervisor is None or _sent(ledger, slot):
+        return None
+    return (slot, 0)
+
+
+def event_id(repo, pr, head_sha, kind, slot, attempt):
+    parts = [repo.casefold(), str(int(pr)), head_sha.lower(), slot, str(int(attempt))]
+    digest = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
+    out = "rs1:%s:%d:%s:%s" % (kind, int(pr), head_sha.lower()[:12], digest)
+    if not EVENT_ID_RE.match(out):
+        raise ValueError("event id out of shape")
+    return out
+
+
+def build_event(f, kind, slot, attempt, age, cfg, repo):
+    audience = TYPES[kind][0]
+    head = f["head_sha"].lower()
+    tier = f.get("tier")
+    marker = f.get("marker") if isinstance(f.get("marker"), dict) else {}
+    on_head = sha_eq(marker.get("commit_sha"), head)
+    findings = {k: marker[k] for k in ("has_any_findings", "has_unresolved_findings") if on_head and isinstance(marker.get(k), bool)}
+    about = slot.split(".", 1)[1] if kind == "owner_unresponsive" else None
+    text = SUMMARY[kind] + (" (%s)" % about if about else "")
+    return {
+        "schema": SCHEMA,
+        "event_id": event_id(repo, f["pr"], head, kind, slot, attempt),
+        "source": SOURCE,
+        "kind": "sweep",
+        "type": kind,
+        "about": about,
+        "audience": audience,
+        "repo": repo,
+        "pr": f["pr"],
+        "head_sha": head,
+        "draft": f.get("draft") is True,
+        "owner": cfg.owner,
+        "cc": list(cfg.cc),
+        "supervisor": cfg.supervisor,
+        "tier": "L%d" % tier if isinstance(tier, int) else None,
+        "rounds": rounds_of(f.get("reviewed")),
+        "round_cap": ROUND_CAPS.get(tier),
+        "p1_open": int(f.get("p1_open") or 0),
+        "ci": f.get("ci"),
+        "findings": findings,
+        "codex": {"status": marker.get("status") if on_head else None, "on_head": bool(on_head)},
+        "age_minutes": int((age or 0) // 60),
+        "attempt": int(attempt) + 1,
+        "summary": "%s #%d @ %s: %s." % (repo, f["pr"], head[:12], text),
+    }
+
+
+def plan_pr(f, now, cfg, repo):
+    """The one event to send for this PR, or None."""
+    for kind, age in classify(f, now, cfg):
+        got = _gate(kind, f.get("ledger"), now, cfg)
+        if got is None:
+            continue
+        slot, attempt = got
+        if slot.startswith("owner_unresponsive."):
+            return slot, build_event(f, "owner_unresponsive", slot, 0, age, cfg, repo)
+        return slot, build_event(f, kind, slot, attempt, age, cfg, repo)
+    return None
+
+
+def context_for(slot):
+    return CONTEXT_PREFIX + slot
