@@ -1,0 +1,20 @@
+# 复制到调用方 repo 的 .github/workflows/review-loop.yml，替换全部 <...> 占位符。
+name: Review Loop
+on:
+  issue_comment: {types: [created, edited]}
+  pull_request: {types: [opened, synchronize, reopened, ready_for_review, closed]}
+  workflow_run: {workflows: ["<CI_WORKFLOW_NAME>"], types: [completed]}
+permissions: {}
+jobs:
+  review-loop:
+    if: ${{ github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.user.login == '<REVIEW_BOT_LOGIN>') }}
+    uses: <TEMPLATE_REPOSITORY>/.github/workflows/review-loop-gate.yml@<TEMPLATE_SHA_40_HEX>
+    permissions: {actions: read, contents: read, pull-requests: read, issues: read, checks: read, statuses: write}
+    with:
+      gate_repository: <GATE_REPOSITORY>
+      gate_ref: <GATE_SHA_40_HEX>
+      owner: <OWNER_SLUG>
+    secrets:
+      REVIEW_LOOP_WEBHOOK: ${{ secrets.REVIEW_LOOP_WEBHOOK }}
+      REVIEW_LOOP_WEBHOOK_KEY: ${{ secrets.REVIEW_LOOP_WEBHOOK_KEY }}
+      REVIEW_LOOP_SIGNING_KEY: ${{ secrets.REVIEW_LOOP_SIGNING_KEY }}
