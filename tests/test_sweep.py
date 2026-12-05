@@ -68,6 +68,21 @@ def planned(f, c=None, now=NOW):
     return None if got is None else got[1]
 
 
+def gql_thread(resolved, login, body):
+    return {"isResolved": resolved, "comments": {"nodes": [{"author": {"login": login}, "body": body}]}}
+
+
+def gql_page(nodes, next_cursor=None, info=True):
+    conn = {"nodes": nodes}
+    if info:
+        conn["pageInfo"] = {"hasNextPage": next_cursor is not None, "endCursor": next_cursor}
+    return {"data": {"repository": {"pullRequest": {"reviewThreads": conn}}}}
+
+
+CODEX_GQL = "chatgpt-codex-connector"
+P1_BODY = "![P1 Badge](x) open"
+
+
 class ConfigTests(unittest.TestCase):
     def test_defaults_and_override(self):
         c = cfg(thresholds="ready_hours=8, max_reminders=3")
@@ -159,6 +174,25 @@ class Classify(unittest.TestCase):
         self.assertEqual(types(f), [])
         f["marker_updated_at"] = NOW - 4 * H
         self.assertEqual(types(f), ["findings_unaddressed"])
+
+    def test_independent_open_p1_without_marker_flag(self):
+        three = ["1" * 40, "2" * 40, HEAD]
+        # at the cap: marker missing, or marker says no unresolved findings -> round_cap_p1, never ready/approval
+        for tier, c in ((2, cfg()), (3, cfg()), (2, cfg(approval_tiers="L2,L3"))):
+            for mk in (None, marker(any_=False, unresolved=False), marker(any_=True, unresolved=False)):
+                f = facts(tier=tier, reviewed=three, marker=mk, p1_open=1, head_pushed_at=NOW - 6 * H, marker_updated_at=NOW - 6 * H)
+                self.assertEqual(types(f, c), ["round_cap_p1"], (tier, mk))
+                self.assertEqual(planned(f, c)["audience"], sweep.ESCALATE)
+        # below the cap: findings_unaddressed after findings_hours, not ready_unmerged
+        f = facts(reviewed=[HEAD], marker=None, p1_open=1, head_pushed_at=NOW - 6 * H)
+        self.assertEqual(types(f), ["findings_unaddressed"])
+        f = facts(marker=marker(), p1_open=2, marker_updated_at=NOW - 6 * H)
+        self.assertEqual(types(f), ["findings_unaddressed"])
+        f = facts(marker=marker(), p1_open=1, marker_updated_at=NOW - 2 * H)
+        self.assertEqual(types(f), [])
+        # no open P1: unchanged
+        f = facts(marker=None, reviewed=three, p1_open=0, head_pushed_at=NOW - 6 * H)
+        self.assertEqual(types(f), ["ready_unmerged"])
 
     def test_findings_at_cap(self):
         three = ["1" * 40, "2" * 40, HEAD]
@@ -293,17 +327,53 @@ class FactsParsing(unittest.TestCase):
         self.assertEqual(sweep_facts.p1_open(rc, reviews, HEAD, 0), 1)
 
         def thread(resolved, login, body):
-            return {"isResolved": resolved, "comments": {"nodes": [{"author": {"login": login}, "body": body}]}}
+            return gql_thread(resolved, login, body)
 
-        data = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [
-            thread(False, "chatgpt-codex-connector", "![P1 Badge](x) round one, never fixed"),
-            thread(True, "chatgpt-codex-connector", "![P1 Badge](x) fixed"),
-            thread(False, "chatgpt-codex-connector", "![P2 Badge](x)"),
+        page = gql_page([
+            thread(False, CODEX_GQL, "![P1 Badge](x) round one, never fixed"),
+            thread(True, CODEX_GQL, "![P1 Badge](x) fixed"),
+            thread(False, CODEX_GQL, "![P2 Badge](x)"),
             thread(False, "someone", "![P1 Badge](x)"),
-        ]}}}}}
-        self.assertEqual(sweep_facts.unresolved_p1_threads(data), 1)
-        self.assertIsNone(sweep_facts.unresolved_p1_threads({"errors": [{"message": "x"}]}))
-        self.assertIsNone(sweep_facts.unresolved_p1_threads(dict(data, errors=[{"message": "x"}])))
+        ])
+        self.assertEqual(sweep_facts.threads_page(page), (1, None))
+        self.assertIsNone(sweep_facts.threads_page({"errors": [{"message": "x"}]}))
+        self.assertIsNone(sweep_facts.threads_page(dict(page, errors=[{"message": "x"}])))
+        self.assertIsNone(sweep_facts.threads_page(gql_page([], info=False)))
+        broken = gql_page([])
+        broken["data"]["repository"]["pullRequest"]["reviewThreads"]["pageInfo"] = {"hasNextPage": True, "endCursor": None}
+        self.assertIsNone(sweep_facts.threads_page(broken))
+
+    def test_thread_pagination(self):
+        calls = []
+        pages = {
+            None: gql_page([gql_thread(False, CODEX_GQL, "![P2 Badge](x)")], "c1"),
+            "c1": gql_page([gql_thread(True, CODEX_GQL, P1_BODY)], "c2"),
+            "c2": gql_page([gql_thread(False, CODEX_GQL, P1_BODY)]),
+        }
+
+        def post(path, obj):
+            self.assertEqual(path, "/graphql")
+            self.assertIn("pageInfo{hasNextPage endCursor}", obj["query"])
+            calls.append(obj["variables"]["after"])
+            return pages[obj["variables"]["after"]]
+
+        self.assertEqual(sweep_facts.unresolved_p1_threads(post, "acme", "widgets", 7), 1)
+        self.assertEqual(calls, [None, "c1", "c2"])
+
+    def test_thread_pagination_fails_closed(self):
+        endless = lambda path, obj: gql_page([], "again")
+        self.assertIsNone(sweep_facts.unresolved_p1_threads(endless, "acme", "widgets", 7, max_pages=3))
+        self.assertIsNone(sweep_facts.unresolved_p1_threads(lambda p, o: gql_page([], info=False), "acme", "widgets", 7))
+
+        def boom(path, obj):
+            raise sweep_facts.ApiError("x")
+
+        self.assertIsNone(sweep_facts.unresolved_p1_threads(boom, "acme", "widgets", 7))
+        second_bad = {None: gql_page([], "c1"), "c1": {"errors": [{"message": "x"}]}}
+        self.assertIsNone(sweep_facts.unresolved_p1_threads(lambda p, o: second_bad[o["variables"]["after"]], "acme", "widgets", 7))
+        # a partial count is never used: the conservative REST fallback counts every Codex inline P1
+        rc = [{"user": {"login": CODEX}, "original_commit_id": OLD, "body": P1_BODY}]
+        self.assertEqual(sweep_facts.p1_open(rc, [], HEAD, None), 1)
 
     def test_pushed_at_uses_first_check_run(self):
         commit = {"commit": {"committer": {"date": "1970-01-01T00:01:00Z"}}}
@@ -343,7 +413,7 @@ class FakeGitHub(object):
         self.statuses = []
         self.posts = []
         self.webhook_codes = [200]
-        self.graphql = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}
+        self.graphql = {None: gql_page([])}
         pr = {
             "number": 7,
             "state": "open",
@@ -385,7 +455,9 @@ class FakeGitHub(object):
         path = url[len("https://api.github.com"):]
         if method == "POST" and path == "/graphql":
             self.graphql_calls = getattr(self, "graphql_calls", 0) + 1
-            return 200, json.dumps(self.graphql).encode("utf-8")
+            after = json.loads(body.decode("utf-8"))["variables"]["after"]
+            reply = self.graphql.get(after) if isinstance(self.graphql, dict) and "errors" not in self.graphql else self.graphql
+            return 200, json.dumps(reply).encode("utf-8")
         if method == "POST":
             m = re.match(r"\A/repos/%s/statuses/([0-9a-f]{40})\Z" % re.escape(REPO), path)
             assert m, path
@@ -527,12 +599,28 @@ class EndToEnd(unittest.TestCase):
         ]
         rc, plan = self.run_plan()
         self.assertEqual([i["payload"]["type"] for i in plan["items"]], ["round_cap_reached"])
-        self.gh.graphql = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [
-            {"isResolved": False, "comments": {"nodes": [{"author": {"login": "chatgpt-codex-connector"}, "body": "![P1 Badge](x)"}]}}
-        ]}}}}}
+        self.gh.graphql = {None: gql_page([gql_thread(False, CODEX_GQL, "![P1 Badge](x)")])}
         rc, plan = self.run_plan()
         self.assertEqual([(i["payload"]["type"], i["payload"]["audience"], i["payload"]["p1_open"]) for i in plan["items"]], [("round_cap_p1", "escalate", 1)])
         self.gh.graphql = {"errors": [{"message": "x"}]}
+        self.gh.routes["/repos/%s/pulls/7/comments" % REPO] = [{"user": {"login": CODEX}, "original_commit_id": "1" * 40, "body": "![P1 Badge](x)"}]
+        rc, plan = self.run_plan()
+        self.assertEqual([i["payload"]["type"] for i in plan["items"]], ["round_cap_p1"])
+
+    def test_open_p1_on_a_later_thread_page_escalates(self):
+        self.run_plan()
+        self.deliver()
+        self.gh.routes["/repos/%s/pulls/7/reviews" % REPO] = [
+            {"user": {"login": CODEX}, "commit_id": c, "body": "x"} for c in ("1" * 40, "2" * 40, HEAD)
+        ]
+        self.gh.graphql = {
+            None: gql_page([gql_thread(False, CODEX_GQL, "![P2 Badge](x)")], "c1"),
+            "c1": gql_page([gql_thread(False, CODEX_GQL, "![P1 Badge](x)")]),
+        }
+        rc, plan = self.run_plan()
+        self.assertEqual([(i["payload"]["type"], i["payload"]["p1_open"]) for i in plan["items"]], [("round_cap_p1", 1)])
+        # a truncated or broken second page falls back to the REST count instead of trusting a partial zero
+        self.gh.graphql = {None: gql_page([], "c1"), "c1": {"errors": [{"message": "x"}]}}
         self.gh.routes["/repos/%s/pulls/7/comments" % REPO] = [{"user": {"login": CODEX}, "original_commit_id": "1" * 40, "body": "![P1 Badge](x)"}]
         rc, plan = self.run_plan()
         self.assertEqual([i["payload"]["type"] for i in plan["items"]], ["round_cap_p1"])

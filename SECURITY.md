@@ -28,6 +28,7 @@
 - 供应链：所有者账号被盗时，新 commit 不会影响已钉住的调用方，但升级环节可被利用；调用方的 `statuses: write` 与 secret 的暴露面以调用方实际运行的 SHA 为界。
 - 接收端平台：平台持有 webhook key，能看到 `Authorization`，但看不到签名密钥，因此无法伪造签名；签名密钥只在调用方 secret 与接收端校验处。
 - 外部 CI：CI 只由外部 app 提供（只发 status／check、没有 Actions workflow）的 repo，在该 app 首次回报前会被当作「无 CI」提前通知一次；之后同一 head 的失败或通过仍会通知（`event_id` 含 CI 状态）。
+- 未解决的 P1 以独立收集的计数为准，不依赖 Codex 状态标记；review thread 分页读不完整时按保守口径（所有轮次的行内 P1）计数。
 - sweep 的提醒在 owner 与 supervisor 都不处理时会停在上限，不再发送；之后只有 head 变化才会重新开始。
 - sweep 依赖 GitHub 的定时触发，可能延迟；repo 长期无活动时 GitHub 会停用定时 workflow。
 - `actions: read` 让 job 能读调用方 repo 的 workflow 列表与运行记录（只读）。

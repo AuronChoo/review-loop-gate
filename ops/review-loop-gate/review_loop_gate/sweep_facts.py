@@ -88,9 +88,11 @@ def requested_at(comments):
 
 CODEX_GRAPHQL_LOGIN = CODEX_LOGIN[: -len("[bot]")] if CODEX_LOGIN.endswith("[bot]") else CODEX_LOGIN
 THREADS_QUERY = (
-    "query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){pullRequest(number:$pr)"
-    "{reviewThreads(first:100){nodes{isResolved comments(first:1){nodes{author{login} body}}}}}}}"
+    "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name)"
+    "{pullRequest(number:$pr){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}"
+    "nodes{isResolved comments(first:1){nodes{author{login} body}}}}}}}"
 )
+MAX_THREAD_PAGES = 10
 
 
 def _is_codex(login):
@@ -101,14 +103,26 @@ def _p1(body):
     return isinstance(body, str) and _P1_RE.search(body) is not None
 
 
-def unresolved_p1_threads(data):
-    """Unresolved review threads opened by Codex with a P1 badge, from the GraphQL reply; None if unreadable."""
+def threads_page(data):
+    """(unresolved Codex P1 threads on this page, next cursor or None), or None when the reply is unusable.
+
+    A page that says hasNextPage without a usable endCursor is unusable: the count would be partial.
+    """
     try:
-        nodes = data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+        conn = data["data"]["repository"]["pullRequest"]["reviewThreads"]
+        nodes = conn["nodes"]
     except (KeyError, TypeError):
         return None
     if not isinstance(nodes, list) or (isinstance(data, dict) and data.get("errors")):
         return None
+    info = conn.get("pageInfo") if isinstance(conn, dict) else None
+    if not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool):
+        return None
+    cursor = None
+    if info["hasNextPage"]:
+        cursor = info.get("endCursor")
+        if not isinstance(cursor, str) or not cursor:
+            return None
     count = 0
     for node in nodes:
         if not isinstance(node, dict) or node.get("isResolved") is not False:
@@ -116,7 +130,28 @@ def unresolved_p1_threads(data):
         first = ((node.get("comments") or {}).get("nodes") or [None])[0]
         if isinstance(first, dict) and _is_codex((first.get("author") or {}).get("login")) and _p1(first.get("body")):
             count += 1
-    return count
+    return count, cursor
+
+
+def unresolved_p1_threads(api_post, owner, name, pr, max_pages=MAX_THREAD_PAGES):
+    """Unresolved Codex P1 review threads across every page; None if any page is unusable or pages run out.
+
+    None sends p1_open() to its conservative fallback instead of trusting a partial count.
+    """
+    total, cursor = 0, None
+    for _ in range(max_pages):
+        variables = {"owner": owner, "name": name, "pr": pr, "after": cursor}
+        try:
+            page = threads_page(api_post("/graphql", {"query": THREADS_QUERY, "variables": variables}))
+        except ApiError:
+            return None
+        if page is None:
+            return None
+        count, cursor = page
+        total += count
+        if cursor is None:
+            return total
+    return None
 
 
 def p1_open(review_comments, reviews, head, threads_count):
@@ -215,12 +250,7 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None):
     threads = None
     if api_post is not None:
         owner, _sep, name = repo.partition("/")
-        try:
-            threads = unresolved_p1_threads(
-                api_post("/graphql", {"query": THREADS_QUERY, "variables": {"owner": owner, "name": name, "pr": pr}})
-            )
-        except ApiError:
-            threads = None
+        threads = unresolved_p1_threads(api_post, owner, name, pr)
     review_comments = paged(api_get, "/repos/%s/pulls/%d/comments" % (repo, pr))
     facts["p1_open"] = p1_open(review_comments, reviews, head, threads)
     files = paged(api_get, "/repos/%s/pulls/%d/files" % (repo, pr))

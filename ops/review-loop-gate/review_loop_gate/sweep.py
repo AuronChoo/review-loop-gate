@@ -231,9 +231,10 @@ def classify(f, now, cfg):
     if age is None:
         return out
     flags = {k: marker.get(k) for k in ("has_any_findings", "has_unresolved_findings")} if on_head else {}
-    if flags.get("has_unresolved_findings") is True:
+    p1_open = (f.get("p1_open") or 0) > 0
+    if flags.get("has_unresolved_findings") is True or p1_open:
         if rounds >= cap:
-            out.append(("round_cap_p1", age) if (f.get("p1_open") or 0) > 0 else ("round_cap_reached", age))
+            out.append(("round_cap_p1", age) if p1_open else ("round_cap_reached", age))
         elif age >= t["findings_hours"] * hour:
             out.append(("findings_unaddressed", age))
         return out
