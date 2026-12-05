@@ -50,7 +50,12 @@ def pr_facts(pr):
 
 def comments(items):
     return [
-        {"actor": (item.get("user") or {}).get("login"), "body": item.get("body")}
+        {
+            "actor": (item.get("user") or {}).get("login"),
+            "body": item.get("body"),
+            "created_at": item.get("created_at"),
+            "updated_at": item.get("updated_at"),
+        }
         for item in items
         if isinstance(item, dict)
     ]
@@ -181,8 +186,9 @@ def _dependabot(workflow):
     return isinstance(path, str) and path.startswith("dynamic/dependabot/")
 
 
-def gather_facts(api_get, repo, pr, webhook_configured, own_workflows=()):
-    raw_pr = api_get("/repos/%s/pulls/%d" % (repo, pr))
+def gather_facts(api_get, repo, pr, webhook_configured, own_workflows=(), raw_pr=None):
+    if raw_pr is None:
+        raw_pr = api_get("/repos/%s/pulls/%d" % (repo, pr))
     facts = {"repo": repo, "pr": pr, "webhook_configured": bool(webhook_configured)}
     facts.update(pr_facts(raw_pr), comments=[], ci=model.CI_UNKNOWN, failing=[])
     if facts["pr_state"] != "open" or facts["from_fork"]:

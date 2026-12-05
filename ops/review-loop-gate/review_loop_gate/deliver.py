@@ -5,9 +5,10 @@ authenticates its sender with its own generated webhook secret, sent only as "Au
 <webhook_key>". The two keys must differ (else keys_not_distinct before any call); the signing key
 never appears in a header or the body.
 
-The dedup record is a commit status on the PR head: context "review-loop/<decision>", state
-"success", description = event_id. It is written only after a 2xx POST, so a failure before that
-leaves nothing and a rerun re-POSTs the same event_id and bytes; the receiver dedups by event_id.
+The dedup record is a commit status on the PR head: context "review-loop/<decision>" (or the
+caller's context, e.g. the sweep's "review-loop/sweep-<slot>"), state "success", description =
+event_id. It is written only after a 2xx POST, so a failure before that leaves nothing and a rerun
+re-POSTs the same event_id and bytes; the receiver dedups by event_id.
 """
 
 import hmac
@@ -46,7 +47,9 @@ def _safe_note(exc):
     return type(exc).__name__ + (" %s" % code if isinstance(code, int) else "")
 
 
-def deliver(rec, payload, webhook_url, api_get, api_post, http_post, signing_key="", webhook_key="", now=None):
+def deliver(
+    rec, payload, webhook_url, api_get, api_post, http_post, signing_key="", webhook_key="", now=None, context=None
+):
     eid = payload["event_id"]
     if not webhook_url:
         return {"outcome": "unconfigured", "event_id": eid}
@@ -59,7 +62,7 @@ def deliver(rec, payload, webhook_url, api_get, api_post, http_post, signing_key
     if hmac.compare_digest(webhook_key.encode("utf-8", "surrogatepass"), signing_key.encode("utf-8", "surrogatepass")):
         raise DeliveryError("keys_not_distinct", "REVIEW_LOOP_WEBHOOK_KEY equals REVIEW_LOOP_SIGNING_KEY")
     repo, pr, sha = rec["repo"], rec["pr"], rec["head_sha"]
-    context = model.STATUS_CONTEXT_PREFIX + rec["decision"]
+    context = context or (model.STATUS_CONTEXT_PREFIX + rec["decision"])
     try:
         statuses = paged(api_get, "/repos/%s/commits/%s/statuses" % (repo, sha))
     except Exception as exc:

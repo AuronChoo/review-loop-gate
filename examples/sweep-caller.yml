@@ -1,0 +1,29 @@
+# Copy to .github/workflows/review-loop-sweep.yml in the caller repository.
+# Pin both SHAs to the same reviewed commit of the template repository.
+name: Review Loop Sweep
+on:
+  schedule:
+    - cron: "23 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Plan only
+        type: boolean
+        default: false
+permissions: {}
+jobs:
+  review-loop-sweep:
+    uses: <TEMPLATE_REPOSITORY>/.github/workflows/review-loop-sweep.yml@<TEMPLATE_SHA_40_HEX>
+    permissions: {actions: read, contents: read, pull-requests: read, issues: read, checks: read, statuses: write}
+    with:
+      gate_repository: <TEMPLATE_REPOSITORY>
+      gate_ref: <TEMPLATE_SHA_40_HEX>
+      owner: <OWNER_SLUG>
+      cc: ""
+      supervisor: <SUPERVISOR_SLUG>
+      approval_tiers: L2,L3
+      dry_run: ${{ inputs.dry_run == true }}
+    secrets:
+      REVIEW_LOOP_WEBHOOK: ${{ secrets.REVIEW_LOOP_WEBHOOK }}
+      REVIEW_LOOP_WEBHOOK_KEY: ${{ secrets.REVIEW_LOOP_WEBHOOK_KEY }}
+      REVIEW_LOOP_SIGNING_KEY: ${{ secrets.REVIEW_LOOP_SIGNING_KEY }}

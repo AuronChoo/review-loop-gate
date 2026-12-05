@@ -14,7 +14,7 @@ on:
       own_workflows:
         description: Comma-separated workflow names whose workflow_run events are ignored (recursion guard).
         type: string
-        default: Review Loop
+        default: Review Loop,Review Loop Sweep
       owner:
         description: Slug of the owner to notify, matching ^[a-z][a-z0-9-]{0,31}$. Missing or invalid means "skip owner_unknown".
         type: string

@@ -1,0 +1,258 @@
+"""Read-only GitHub facts for the sweep: open PRs, Codex review history, and the sweep ledger."""
+
+import datetime
+import re
+
+from .github_facts import ApiError, gather_facts, paged
+from .marker import CODEX_LOGIN, MARKER, parse_review_state, sha_eq
+from . import model
+from .sweep import CONTEXT_PREFIX
+
+GATE_CONTEXTS = frozenset(model.STATUS_CONTEXT_PREFIX + d for d in model.NOTIFY_DECISIONS)
+
+MAX_OPEN_PRS = 50
+_RECEIPT_RE = re.compile(r"\*\*Reviewed commit:\*\*\s*`([0-9a-fA-F]{7,64})`")
+_REQUEST_RE = re.compile(r"(?i)(?:^|\s)@codex\s+(?:security\s+)?review\b")
+_P1_RE = re.compile(r"!\[P1 Badge\]")
+
+
+def epoch(value):
+    """ISO-8601 'YYYY-MM-DDTHH:MM:SSZ' (fraction and offset allowed) -> Unix seconds, else None."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    try:
+        stamp = datetime.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        return None
+    return int(stamp.timestamp())
+
+
+def open_prs(api_get, repo):
+    items = paged(api_get, "/repos/%s/pulls?state=open&sort=created&direction=asc" % repo)
+    nums = [p.get("number") for p in items if isinstance(p, dict)]
+    nums = [n for n in nums if isinstance(n, int) and not isinstance(n, bool) and n > 0]
+    return nums[:MAX_OPEN_PRS], max(0, len(nums) - MAX_OPEN_PRS)
+
+
+def _codex_marker(comments):
+    marked = [
+        c
+        for c in comments
+        if c.get("actor") == CODEX_LOGIN and isinstance(c.get("body"), str) and MARKER in c["body"]
+    ]
+    if len(marked) != 1:
+        return None, None
+    return parse_review_state(marked[0]["body"]), epoch(marked[0].get("updated_at"))
+
+
+def _resolve(short, full_shas):
+    for sha in full_shas:
+        if sha_eq(short, sha):
+            return sha
+    return short.lower()
+
+
+def reviewed_commits(comments, reviews, marker, full_shas):
+    """Commits Codex finished reviewing: its PR reviews, its 'Reviewed commit' receipts, a completed marker."""
+    out = []
+    for r in reviews:
+        if isinstance(r, dict) and (r.get("user") or {}).get("login") == CODEX_LOGIN:
+            sha = r.get("commit_id")
+            if isinstance(sha, str):
+                out.append(sha.lower())
+            m = _RECEIPT_RE.search(r.get("body") or "") if isinstance(r.get("body"), str) else None
+            if m:
+                out.append(_resolve(m.group(1), full_shas))
+    for c in comments:
+        if c.get("actor") == CODEX_LOGIN and isinstance(c.get("body"), str):
+            for m in _RECEIPT_RE.finditer(c["body"]):
+                out.append(_resolve(m.group(1), full_shas))
+    if isinstance(marker, dict) and marker.get("status") == "completed":
+        out.append(_resolve(marker["commit_sha"], full_shas))
+    return out
+
+
+def requested_at(comments):
+    """Latest '@codex review' comment by anyone but Codex itself."""
+    times = [
+        epoch(c.get("created_at"))
+        for c in comments
+        if c.get("actor") != CODEX_LOGIN and isinstance(c.get("body"), str) and _REQUEST_RE.search(c["body"])
+    ]
+    times = [t for t in times if t is not None]
+    return max(times) if times else None
+
+
+CODEX_GRAPHQL_LOGIN = CODEX_LOGIN[: -len("[bot]")] if CODEX_LOGIN.endswith("[bot]") else CODEX_LOGIN
+THREADS_QUERY = (
+    "query($owner:String!,$name:String!,$pr:Int!,$after:String){repository(owner:$owner,name:$name)"
+    "{pullRequest(number:$pr){reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}"
+    "nodes{isResolved comments(first:1){nodes{author{login} body}}}}}}}"
+)
+MAX_THREAD_PAGES = 10
+
+
+def _is_codex(login):
+    return login in (CODEX_LOGIN, CODEX_GRAPHQL_LOGIN)
+
+
+def _p1(body):
+    return isinstance(body, str) and _P1_RE.search(body) is not None
+
+
+def threads_page(data):
+    """(unresolved Codex P1 threads on this page, next cursor or None), or None when the reply is unusable.
+
+    A page that says hasNextPage without a usable endCursor is unusable: the count would be partial.
+    """
+    try:
+        conn = data["data"]["repository"]["pullRequest"]["reviewThreads"]
+        nodes = conn["nodes"]
+    except (KeyError, TypeError):
+        return None
+    if not isinstance(nodes, list) or (isinstance(data, dict) and data.get("errors")):
+        return None
+    info = conn.get("pageInfo") if isinstance(conn, dict) else None
+    if not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool):
+        return None
+    cursor = None
+    if info["hasNextPage"]:
+        cursor = info.get("endCursor")
+        if not isinstance(cursor, str) or not cursor:
+            return None
+    count = 0
+    for node in nodes:
+        if not isinstance(node, dict) or node.get("isResolved") is not False:
+            continue
+        first = ((node.get("comments") or {}).get("nodes") or [None])[0]
+        if isinstance(first, dict) and _is_codex((first.get("author") or {}).get("login")) and _p1(first.get("body")):
+            count += 1
+    return count, cursor
+
+
+def unresolved_p1_threads(api_post, owner, name, pr, max_pages=MAX_THREAD_PAGES):
+    """Unresolved Codex P1 review threads across every page; None if any page is unusable or pages run out.
+
+    None sends p1_open() to its conservative fallback instead of trusting a partial count.
+    """
+    total, cursor = 0, None
+    for _ in range(max_pages):
+        variables = {"owner": owner, "name": name, "pr": pr, "after": cursor}
+        try:
+            page = threads_page(api_post("/graphql", {"query": THREADS_QUERY, "variables": variables}))
+        except ApiError:
+            return None
+        if page is None:
+            return None
+        count, cursor = page
+        total += count
+        if cursor is None:
+            return total
+    return None
+
+
+def p1_open(review_comments, reviews, head, threads_count):
+    """Open Codex P1s: unresolved P1 threads from any round, plus P1 badges in Codex review bodies on the head.
+
+    Without thread data (GraphQL unreadable) every Codex inline P1 from any round counts, so the cap
+    escalates rather than lands (fail closed).
+    """
+    if threads_count is None:
+        threads_count = sum(
+            1
+            for c in review_comments
+            if isinstance(c, dict) and _is_codex((c.get("user") or {}).get("login")) and _p1(c.get("body"))
+        )
+    bodies = sum(
+        1
+        for r in reviews
+        if isinstance(r, dict)
+        and _is_codex((r.get("user") or {}).get("login"))
+        and sha_eq(r.get("commit_id"), head)
+        and _p1(r.get("body"))
+    )
+    return threads_count + bodies
+
+
+def pushed_at(head_commit, head_check_runs):
+    """When the head reached GitHub: the later of its committer date and its first check run's start.
+
+    A rebased or cherry-picked commit keeps an old committer date; the check runs start on push.
+    """
+    times = [epoch(((head_commit.get("commit") or {}).get("committer") or {}).get("date"))]
+    starts = [epoch(r.get("started_at")) for r in head_check_runs if isinstance(r, dict)]
+    starts = [t for t in starts if t is not None]
+    if starts:
+        times.append(min(starts))
+    times = [t for t in times if t is not None]
+    return max(times) if times else None
+
+
+def ledger(statuses):
+    """{slot: [sent_at, ...]} from successful 'review-loop/sweep-<slot>' statuses on the head."""
+    out = {}
+    for s in statuses:
+        if not isinstance(s, dict) or s.get("state") != "success":
+            continue
+        context = s.get("context")
+        if isinstance(context, str) and context.startswith(CONTEXT_PREFIX):
+            when = epoch(s.get("created_at"))
+            if when is not None:
+                out.setdefault(context[len(CONTEXT_PREFIX):], []).append(when)
+    return out
+
+
+def gate_sent(statuses):
+    """event_ids the event-driven gate already delivered for this head (its own dedup records)."""
+    return sorted(
+        s["description"]
+        for s in statuses
+        if isinstance(s, dict)
+        and s.get("state") == "success"
+        and isinstance(s.get("description"), str)
+        and isinstance(s.get("context"), str)
+        and s["context"] in GATE_CONTEXTS
+    )
+
+
+def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None):
+    raw = api_get("/repos/%s/pulls/%d" % (repo, pr))
+    if not isinstance(raw, dict):
+        raise ApiError("pull request payload is not an object")
+    facts = gather_facts(api_get, repo, pr, True, own_workflows=own_workflows, raw_pr=raw)
+    facts["updated_at"] = epoch(raw.get("updated_at"))
+    facts["mergeable"] = raw.get("mergeable") if isinstance(raw.get("mergeable"), bool) else None
+    facts["labels"] = [l.get("name") for l in raw.get("labels") or [] if isinstance(l, dict)]
+    facts["body"] = raw.get("body") if isinstance(raw.get("body"), str) else ""
+    head = facts.get("head_sha")
+    if facts["pr_state"] != "open" or facts["from_fork"] or not isinstance(head, str):
+        return facts
+    head = head.lower()
+    statuses = paged(api_get, "/repos/%s/commits/%s/statuses" % (repo, head))
+    facts["ledger"] = ledger(statuses)
+    facts["gate_sent"] = gate_sent(statuses)
+    if facts["draft"]:
+        return facts
+    commits = paged(api_get, "/repos/%s/pulls/%d/commits" % (repo, pr))
+    full = [c.get("sha").lower() for c in commits if isinstance(c, dict) and isinstance(c.get("sha"), str)]
+    head_commit = next((c for c in commits if isinstance(c, dict) and sha_eq(c.get("sha"), head)), {})
+    runs = paged(api_get, "/repos/%s/commits/%s/check-runs" % (repo, head), key="check_runs")
+    facts["head_pushed_at"] = pushed_at(head_commit, runs)
+    comments = facts.get("comments") or []
+    marker, marker_at = _codex_marker(comments)
+    facts["marker"], facts["marker_updated_at"] = marker, marker_at
+    reviews = paged(api_get, "/repos/%s/pulls/%d/reviews" % (repo, pr))
+    facts["reviewed"] = reviewed_commits(comments, reviews, marker, full)
+    facts["requested_at"] = requested_at(comments)
+    threads = None
+    if api_post is not None:
+        owner, _sep, name = repo.partition("/")
+        threads = unresolved_p1_threads(api_post, owner, name, pr)
+    review_comments = paged(api_get, "/repos/%s/pulls/%d/comments" % (repo, pr))
+    facts["p1_open"] = p1_open(review_comments, reviews, head, threads)
+    files = paged(api_get, "/repos/%s/pulls/%d/files" % (repo, pr))
+    facts["files"] = [f.get("filename") for f in files if isinstance(f, dict)]
+    return facts
