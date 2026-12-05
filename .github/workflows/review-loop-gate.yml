@@ -28,7 +28,7 @@ on:
         description: Receiver URL. Missing means "log and skip".
         required: false
       REVIEW_LOOP_WEBHOOK_KEY:
-        description: The receiver's own webhook secret, sent only as "Authorization: Bearer". Required whenever REVIEW_LOOP_WEBHOOK is set.
+        description: 'The receiver''s own webhook secret, sent only as "Authorization: Bearer". Required whenever REVIEW_LOOP_WEBHOOK is set.'
         required: false
       REVIEW_LOOP_SIGNING_KEY:
         description: HMAC-SHA256 key for the signed envelope and signature header. Never sent as a header value. Required whenever REVIEW_LOOP_WEBHOOK is set.
