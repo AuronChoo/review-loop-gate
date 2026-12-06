@@ -14,7 +14,11 @@ PER_PAGE = 100
 
 
 class ApiError(RuntimeError):
-    pass
+    """`status` is the HTTP status when the failure was a non-2xx reply, else None."""
+
+    def __init__(self, message, status=None):
+        RuntimeError.__init__(self, message)
+        self.status = status
 
 
 def _full_sha(value):
@@ -62,8 +66,8 @@ def comments(items):
 
 
 def _is_own_check(name):
-    return isinstance(name, str) and (
-        name == model.GATE_JOB_NAME or name.endswith(" / " + model.GATE_JOB_NAME)
+    return isinstance(name, str) and any(
+        name == own or name.endswith(" / " + own) for own in model.OWN_JOB_NAMES
     )
 
 
@@ -186,11 +190,31 @@ def _dependabot(workflow):
     return isinstance(path, str) and path.startswith("dynamic/dependabot/")
 
 
+def _str_or_none(value):
+    return value if isinstance(value, str) else None
+
+
+def identity_facts(pr):
+    """Author (API user login and type), base branch and the repository default branch. None-safe."""
+    user = pr.get("user")
+    user = user if isinstance(user, dict) else {}
+    base = pr.get("base")
+    base = base if isinstance(base, dict) else {}
+    base_repo = base.get("repo")
+    base_repo = base_repo if isinstance(base_repo, dict) else {}
+    return {
+        "author": {"login": _str_or_none(user.get("login")), "type": _str_or_none(user.get("type"))},
+        "base_ref": _str_or_none(base.get("ref")),
+        "default_branch": _str_or_none(base_repo.get("default_branch")),
+    }
+
+
 def gather_facts(api_get, repo, pr, webhook_configured, own_workflows=(), raw_pr=None):
     if raw_pr is None:
         raw_pr = api_get("/repos/%s/pulls/%d" % (repo, pr))
     facts = {"repo": repo, "pr": pr, "webhook_configured": bool(webhook_configured)}
     facts.update(pr_facts(raw_pr), comments=[], ci=model.CI_UNKNOWN, failing=[])
+    facts.update(identity_facts(raw_pr))
     if facts["pr_state"] != "open" or facts["from_fork"]:
         return facts
     facts["comments"] = comments(paged(api_get, "/repos/%s/issues/%d/comments" % (repo, pr)))

@@ -639,12 +639,19 @@ class EndToEnd(unittest.TestCase):
 
 
 class Publishable(unittest.TestCase):
-    FILES = [
+    RUNTIME = [
         "ops/review-loop-gate/review_loop_gate/sweep.py",
         "ops/review-loop-gate/review_loop_gate/sweep_facts.py",
         "ops/review-loop-gate/run_gate.py",
+        "ops/review-loop-gate/review_loop_gate/dependabot_merge.py",
+        "ops/review-loop-gate/review_loop_gate/github_facts.py",
+        "ops/review-loop-gate/review_loop_gate/model.py",
+    ]
+    FILES = RUNTIME + [
+        "examples/dependabot-merge-caller.yml",
         ".github/workflows/review-loop-sweep.yml",
         "examples/sweep-caller.yml",
+        ".github/workflows/review-loop-dependabot-merge.yml",
     ]
     PATTERNS = [
         r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}",
@@ -662,7 +669,7 @@ class Publishable(unittest.TestCase):
                 self.assertEqual(hits, [], "%s matches %s" % (rel, pat))
 
     def test_runtime_ascii(self):
-        for rel in self.FILES[:3]:
+        for rel in self.RUNTIME:
             (ROOT / rel).read_bytes().decode("ascii")
 
 

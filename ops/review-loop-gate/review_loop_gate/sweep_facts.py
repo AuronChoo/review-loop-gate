@@ -177,6 +177,26 @@ def p1_open(review_comments, reviews, head, threads_count):
     return threads_count + bodies
 
 
+def commits_meta(commits):
+    """Per-commit provenance: API author and committer logins and the signature verdict. None-safe."""
+    out = []
+    for c in commits:
+        c = c if isinstance(c, dict) else {}
+        inner = c.get("commit") if isinstance(c.get("commit"), dict) else {}
+        ver = inner.get("verification") if isinstance(inner.get("verification"), dict) else {}
+        author = c.get("author") if isinstance(c.get("author"), dict) else {}
+        committer = c.get("committer") if isinstance(c.get("committer"), dict) else {}
+        out.append(
+            {
+                "author": author.get("login") if isinstance(author.get("login"), str) else None,
+                "committer": committer.get("login") if isinstance(committer.get("login"), str) else None,
+                "verified": ver.get("verified") is True,
+                "reason": ver.get("reason") if isinstance(ver.get("reason"), str) else None,
+            }
+        )
+    return out
+
+
 def pushed_at(head_commit, head_check_runs):
     """When the head reached GitHub: the later of its committer date and its first check run's start.
 
@@ -239,6 +259,7 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None):
     commits = paged(api_get, "/repos/%s/pulls/%d/commits" % (repo, pr))
     full = [c.get("sha").lower() for c in commits if isinstance(c, dict) and isinstance(c.get("sha"), str)]
     head_commit = next((c for c in commits if isinstance(c, dict) and sha_eq(c.get("sha"), head)), {})
+    facts["commits_meta"] = commits_meta(commits)
     runs = paged(api_get, "/repos/%s/commits/%s/check-runs" % (repo, head), key="check_runs")
     facts["head_pushed_at"] = pushed_at(head_commit, runs)
     comments = facts.get("comments") or []

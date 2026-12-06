@@ -45,7 +45,7 @@ on:
       own_workflows:
         description: Comma-separated workflow names of the review loop itself; never counted as CI.
         type: string
-        default: Review Loop,Review Loop Sweep
+        default: Review Loop,Review Loop Sweep,Dependabot Merge
       dry_run:
         description: Plan only; post nothing and write nothing.
         type: boolean

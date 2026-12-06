@@ -13,6 +13,7 @@ import hashlib
 import re
 
 from . import model
+from .dependabot_merge import is_dependabot
 from .marker import FULL_SHA_RE, sha_eq
 
 SCHEMA = "review-loop-sweep.v1"
@@ -252,7 +253,9 @@ def classify(f, now, cfg):
             out.append(("merge_conflict", age))
         return out
     if age >= t["ready_hours"] * hour:
-        out.append(("approval_needed", age) if tier in cfg.approval_tiers else ("ready_unmerged", age))
+        # Dependabot PRs never wait for human approval (owner rule); dependabot-merge lands them.
+        needs_approval = tier in cfg.approval_tiers and not is_dependabot(f.get("author"))
+        out.append(("approval_needed", age) if needs_approval else ("ready_unmerged", age))
     return out
 
 

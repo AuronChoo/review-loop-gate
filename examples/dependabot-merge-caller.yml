@@ -1,0 +1,29 @@
+# Copy to .github/workflows/dependabot-merge.yml in the caller repository and replace every <...>.
+# Pin both SHAs to the same reviewed commit of the template repository.
+# Keep the workflow name "Dependabot Merge": it is in the default own_workflows list, so this
+# workflow is never counted as CI.
+name: Dependabot Merge
+on:
+  issue_comment: {types: [created, edited]}
+  workflow_run: {workflows: ["<CI_WORKFLOW_NAME>"], types: [completed]}
+  schedule:
+    - cron: "41 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Evaluate only
+        type: boolean
+        default: false
+permissions: {}
+jobs:
+  dependabot-merge:
+    if: ${{ github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.user.login == 'chatgpt-codex-connector[bot]') }}
+    uses: <GATE_REPOSITORY>/.github/workflows/review-loop-dependabot-merge.yml@<GATE_SHA_40_HEX>
+    permissions: {actions: read, checks: read, contents: write, issues: read, pull-requests: write, statuses: read}
+    with:
+      gate_repository: <GATE_REPOSITORY>
+      gate_ref: <GATE_SHA_40_HEX>
+      block_on: p1
+      merge_method: squash
+      pr_number: ${{ format('{0}', github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '') }}
+      dry_run: ${{ inputs.dry_run == true }}

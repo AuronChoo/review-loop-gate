@@ -5,6 +5,9 @@ SCHEMA_PAYLOAD = "review-loop-webhook.v1"
 SOURCE = "github-action-review-loop"
 STATUS_CONTEXT_PREFIX = "review-loop/"
 GATE_JOB_NAME = "review-loop-gate"
+DEPENDABOT_MERGE_JOB_NAME = "review-loop-dependabot-merge"
+# Check runs of these jobs are the review loop itself and never count as CI.
+OWN_JOB_NAMES = (GATE_JOB_NAME, DEPENDABOT_MERGE_JOB_NAME)
 
 NOTIFY_OWNER = "notify_owner"
 NOTIFY_FAILURE = "notify_failure"

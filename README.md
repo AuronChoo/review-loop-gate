@@ -16,6 +16,8 @@
 | `examples/caller.yml` | 调用方示例 |
 | `.github/workflows/review-loop-sweep.yml` | 定时兜底 sweep（仅 `workflow_call`，见下文） |
 | `examples/sweep-caller.yml` | sweep 调用方示例（`schedule` + `workflow_dispatch`） |
+| `.github/workflows/review-loop-dependabot-merge.yml` | Dependabot PR 自动合并（仅 `workflow_call`，见下文） |
+| `examples/dependabot-merge-caller.yml` | 自动合并调用方示例 |
 | `SECURITY.md` | 威胁模型、必要条件、剩余风险 |
 | `DESENSE-SCAN.txt` | 本目录的去敏扫描记录（不含内部名称；完整私有记录在上一层） |
 
@@ -103,8 +105,24 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 - 不会成环：sweep 只读 PR、只写 commit status；commit status 不会触发调用方的 workflow；sweep 自己从不留言、不重新触发 Codex 或 CI。
 - 阈值（`thresholds` 输入，`key=整数` 逗号分隔，越界即失败）：`codex_wait_minutes=45`、`findings_hours=3`、`ci_red_hours=3`、`ci_stuck_hours=6`、`conflict_hours=6`、`ready_hours=4`、`draft_hours=48`、`remind_every_hours=12`、`max_reminders=2`、`max_events=20`（每次运行最多发几个，其余下次）。
 - 权限与 gate 相同，唯一写权限是 `statuses: write`。Plan 一步不拿任何 webhook secret；Deliver 一步投递前再读一次 PR，head 变了或 PR 关了就不发。单个 PR 读取或投递出错只记一笔，不影响其他 PR（job 最后标红）。「head 推上来的时间」取 commit 的 committer 时间与该 head 第一个 check run 开始时间中较晚者（rebase 或 cherry-pick 会保留旧的 committer 时间）。
-- `own_workflows` 默认 `Review Loop,Review Loop Sweep`：gate 与 sweep 两个 workflow 都不算 CI。gate 的默认值同步改成这两个名字；只升 sweep、不升 gate 的调用方，在没有其他 CI 的 repo 上会一直是 `ci_pending`，所以两者要一起升。
+- `own_workflows` 默认 `Review Loop,Review Loop Sweep,Dependabot Merge`：gate、sweep 与 Dependabot 合并三个 workflow 都不算 CI。gate 与 sweep 的默认值同步改成这三个名字；只升其中一个的调用方，在没有其他 CI 的 repo 上会一直是 `ci_pending`，所以两者要一起升。
 - 本地试跑：`GITHUB_REPOSITORY=<owner/name> GH_TOKEN=<只读 token> REVIEW_LOOP_OWNER=<OWNER_SLUG> python3 run_gate.py sweep-plan --out plan.json`，只读，不发任何东西。
+
+## Dependabot 自动合并
+
+gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-dependabot-merge.yml`（子命令 `run_gate.py dependabot-merge`）。规则：Dependabot 的 PR 在 **CI 绿** 且 **没有未解决的 Codex P1** 时自动合并，不受「只有 L0／L1 自动合并」的限制，也不需要 L2／L3 的人工批准（sweep 对 Dependabot PR 也不再发 `approval_needed`，按 `ready_unmerged` 处理）。
+
+- 作者只认 GitHub API 返回的 PR `user`：`login == "dependabot[bot]"` 且 `type == "Bot"`，精确比较。标题、标签、分支名、正文一律不看。
+- 以下全部成立才合并，否则记 `skip:<原因>`：PR open、不是 fork、不是 draft、head 是完整 SHA、base 是 repo 默认分支、`mergeable` 为 true（计算中按 `mergeability_unknown` 跳过，下次再看）；恰好一条 Codex 状态标记，`status` 为 `completed` 且针对当前 head；CI 为 `green`；未解决的 P1 计数为 0（读法与 sweep 相同：GraphQL review thread 加 head 上 Codex review 正文；读不全时按保守口径计数）。
+- `block_on`：`p1`（默认，只有未解决的 P1 挡住合并，即上面的规则）或 `any`（标记里 `has_unresolved_findings` 不是 false 也挡住）。
+- **没有 PR CI 的 repo 永远不会自动合并**：`ci` 为 `none`、`pending`、`unknown`、`red` 都不算绿。本 job 自己的 check（`review-loop-dependabot-merge`）不算 CI。
+- 提交来源：PR 的每一个 commit 都必须是 API 作者 `dependabot[bot]`、committer `web-flow`、签名 `verified` 且 reason 为 `valid`；缺少或有人手工推过 commit，记 `foreign_commits`／`commits_unknown`，不自动合并。
+- 合并调用 `PUT /repos/{repo}/pulls/{n}/merge`，带上评估时的 head SHA 与 `merge_method`（`squash`／`merge`／`rebase`，默认 `squash`），提交信息用 GitHub 默认值。评估后 head 变了，GitHub 拒绝合并。405／409／403／422（不可合并、head 已变、token 无权合并，例如 PR 改了 workflow 文件、校验失败）记 `merge_failed:<状态码>`，不算 job 失败；读 GitHub 失败才 exit 1。每个 PR 一行：`review-loop-dependabot: pr=N head=<12 位> result=merged|skip:<原因>|merge_failed:<状态码>|dry_run_would_merge|read_failed`。
+- 用 workflow 的 `github.token` 完成的合并**不会触发**由 `push` 触发的 workflow（GitHub 的防递归规则）。默认分支上依赖 `push` 的部署或发布需要另行触发。
+- 由 Dependabot 触发的运行（例如 Dependabot PR 上 CI 完成后的 `workflow_run`）可能只拿到只读 token，此时合并记 `merge_failed:403`；定时触发会在下一轮合并。
+- 权限：`actions: read`、`checks: read`、`contents: write`、`issues: read`、`pull-requests: write`、`statuses: read`；不需要任何 secret。branch protection 的必需审阅或必需检查仍然有效，不满足时 GitHub 拒绝合并（`merge_failed:405`）。
+
+接入：复制 `examples/dependabot-merge-caller.yml` 到调用方 repo 的 `.github/workflows/dependabot-merge.yml`，按完整 SHA 钉住 `uses:` 与 `gate_ref`，把 `<CI_WORKFLOW_NAME>` 换成调用方的 CI workflow 名。触发：Codex 留言（`issue_comment`，job 的 `if` 只放行 `chatgpt-codex-connector[bot]` 在 PR 上的留言）、CI 完成（`workflow_run`）、每 2 小时的 `schedule`、手动 `workflow_dispatch`（可勾选 `dry_run`，只评估不合并）。`pr_number` 为空时检查所有 open 的 Dependabot PR（最多 50 个）。workflow 名保持 `Dependabot Merge`（在 `own_workflows` 默认值里）。gate 与 sweep 的 `own_workflows` 默认值不含这个名字：在没有其他 CI 的 repo 上加入本 workflow 后，要把 `Dependabot Merge` 也加进 gate 与 sweep 的 `own_workflows`，否则它们会把它当成尚未开始的 CI（`ci_pending`）。
 
 ## 仓库设置
 
