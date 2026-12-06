@@ -9,13 +9,13 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from review_loop_gate import model
+from review_loop_gate import dependabot_merge, model
 from review_loop_gate.decide import decide, triage_event
 from review_loop_gate.deliver import DeliveryError, deliver
 from review_loop_gate.github_facts import ApiError, gather_facts
 from review_loop_gate.payload import build_payload
 from review_loop_gate.signature import unwrap, verify
-from review_loop_gate import sweep
+from review_loop_gate import sweep, sweep_facts
 from review_loop_gate.sweep_facts import gather_pr, open_prs
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -69,7 +69,7 @@ class GitHub:
         except Exception as exc:
             raise ApiError("%s -> %s" % (where, type(exc).__name__)) from None
         if not 200 <= status < 300:
-            raise ApiError("%s -> HTTP %s" % (where, status))
+            raise ApiError("%s -> HTTP %s" % (where, status), status=status)
         try:
             return json.loads(raw.decode("utf-8")) if raw else {}
         except ValueError:
@@ -80,6 +80,9 @@ class GitHub:
 
     def post(self, path, obj):
         return self._call("POST", path, obj)
+
+    def put(self, path, obj):
+        return self._call("PUT", path, obj)
 
 
 def _append(path, text):
@@ -277,6 +280,101 @@ def cmd_sweep_deliver(args, env, http):
     return 1 if failed else 0
 
 
+DEPENDABOT_PREFIX = "review-loop-dependabot"
+
+
+def _dependabot_candidates(get, repo):
+    """(PR numbers to evaluate, dropped count). Pre-filters on the API user in the open-PR list payload.
+
+    A PR whose author the list did not show is kept; cmd_dependabot_merge checks it after gather_pr.
+    """
+    listed = []
+    prefix = "/repos/%s/pulls?state=open" % repo
+
+    def capture(path):
+        data = get(path)
+        if path.startswith(prefix) and isinstance(data, list):
+            listed.extend(data)
+        return data
+
+    numbers, _dropped = open_prs(capture, repo)
+    authors = {}
+    order = []
+    for item in listed:
+        num = item.get("number") if isinstance(item, dict) else None
+        user = item.get("user") if isinstance(item, dict) else None
+        valid = isinstance(num, int) and not isinstance(num, bool) and num > 0
+        if valid and isinstance(user, dict) and num not in authors:
+            authors[num] = user
+            order.append(num)
+    out = [n for n in order if dependabot_merge.is_dependabot(authors[n])]
+    out += [n for n in numbers if n not in authors and n not in out]
+    limit = sweep_facts.MAX_OPEN_PRS
+    return out[:limit], max(0, len(out) - limit)
+
+
+def _merge(gh, repo, pr, head, method):
+    try:
+        reply = gh.put("/repos/%s/pulls/%d/merge" % (repo, pr), {"sha": head, "merge_method": method})
+    except ApiError as exc:
+        return "merge_failed:%s" % (exc.status if isinstance(exc.status, int) else "none")
+    except Exception:  # never let one merge stop the others; no message, it may echo request data
+        return "merge_failed:none"
+    if isinstance(reply, dict) and reply.get("merged") is True:
+        return "merged"
+    return "merge_failed:200"
+
+
+def cmd_dependabot_merge(args, env, http):
+    """Merge Dependabot PRs whose CI is green and that have no unresolved Codex P1.
+
+    Each merge pins the evaluated head SHA, so GitHub refuses it if the head moved since. Merge
+    refusals are outcomes (exit 0); a failed read is exit 1, after the other PRs were handled.
+    """
+    repo = env.get("GITHUB_REPOSITORY")
+    block_on = dependabot_merge.parse_block_on(env.get("REVIEW_LOOP_BLOCK_ON") or dependabot_merge.BLOCK_ON_P1)
+    method = dependabot_merge.parse_merge_method(env.get("REVIEW_LOOP_MERGE_METHOD") or "squash")
+    dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true"
+    own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
+    gh = GitHub(env, http)
+    if args.pr is not None:
+        numbers, dropped, single = [args.pr], 0, True
+    else:
+        numbers, dropped = _dependabot_candidates(gh.get, repo)
+        single = False
+    rows, errors, merged = [], 0, 0
+    for pr in numbers:
+        try:
+            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post)
+        except Exception:  # one PR must not stop the others; class names and messages stay out of the log
+            errors += 1
+            rows.append((pr, "-", "read_failed"))
+            continue
+        if not single and not dependabot_merge.is_dependabot(facts.get("author")):
+            continue
+        verdict = dependabot_merge.evaluate(facts, block_on)
+        raw_head = facts.get("head_sha")
+        head = raw_head.lower() if isinstance(raw_head, str) else ""
+        if verdict["decision"] != dependabot_merge.MERGE:
+            result = "skip:%s" % verdict["reason"]
+        elif dry_run:
+            result = "dry_run_would_merge"
+        else:
+            result = _merge(gh, repo, pr, head, method)
+            merged += result == "merged"
+        rows.append((pr, head[:12] or "-", result))
+    lines = ["| PR | head | result |", "|---|---|---|"]
+    lines += ["| #%s | `%s` | `%s` |" % row for row in rows]
+    _append(env.get("GITHUB_STEP_SUMMARY"), "\n".join(lines) + "\n")
+    for row in rows:
+        print("%s: pr=%s head=%s result=%s" % ((DEPENDABOT_PREFIX,) + row))
+    print(
+        "%s: evaluated=%d merged=%d dropped_prs=%d read_errors=%d dry_run=%s"
+        % (DEPENDABOT_PREFIX, len(rows), merged, dropped, errors, "true" if dry_run else "false")
+    )
+    return 1 if errors else 0
+
+
 def cmd_verify(args, env):
     with open(args.body, "rb") as fh:
         body = fh.read()
@@ -306,9 +404,12 @@ def main(argv=None, env=None, http=None, clock=None):
     ver.add_argument("--envelope", action="store_true")
     sub.add_parser("sweep-plan").add_argument("--out", required=True)
     sub.add_parser("sweep-deliver").add_argument("--in", dest="infile", required=True)
+    sub.add_parser("dependabot-merge").add_argument("--pr", type=int, default=None)
     args = parser.parse_args(argv)
     if args.cmd == "verify" and args.envelope and (args.timestamp is not None or args.signature is not None):
         parser.error("--envelope carries its own timestamp and signature")
+    if args.cmd == "dependabot-merge" and args.pr is not None and args.pr <= 0:
+        parser.error("--pr must be a positive pull request number")
     env = os.environ if env is None else env
     if args.cmd == "verify":
         return cmd_verify(args, env)
@@ -320,12 +421,17 @@ def main(argv=None, env=None, http=None, clock=None):
             return cmd_sweep_plan(args, env, http, clock or time.time)
         if args.cmd == "sweep-deliver":
             return cmd_sweep_deliver(args, env, http)
+        if args.cmd == "dependabot-merge":
+            return cmd_dependabot_merge(args, env, http)
         return cmd_deliver(args, env, http)
     except ApiError as exc:
         print("review-loop: GitHub API read failed: %s" % exc)
         return 1
     except sweep.ConfigError as exc:
         print("review-loop-sweep: bad configuration: %s" % exc)
+        return 2
+    except dependabot_merge.ConfigError as exc:
+        print("%s: bad configuration: %s" % (DEPENDABOT_PREFIX, exc))
         return 2
 
 

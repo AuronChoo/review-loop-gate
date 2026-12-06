@@ -1,0 +1,124 @@
+name: Review Loop Dependabot Merge
+
+# Merges Dependabot pull requests when CI is green and no Codex P1 is unresolved (owner rule).
+# The author is identified only by the GitHub API pull-request user (login "dependabot[bot]", type
+# "Bot"). Every merge pins the evaluated head SHA, so GitHub refuses it if the head moved since.
+# Called from a caller's issue_comment / workflow_run / schedule / workflow_dispatch. No secrets.
+
+on:
+  workflow_call:
+    inputs:
+      gate_repository:
+        description: owner/name of the repository that holds the gate code. The caller's github.token must be able to read it.
+        type: string
+        required: true
+      gate_ref:
+        description: Full commit SHA of gate_repository to run.
+        type: string
+        required: true
+      block_on:
+        description: p1 (only an unresolved Codex P1 blocks) or any (also any unresolved Codex finding).
+        type: string
+        default: p1
+      merge_method:
+        description: squash, merge or rebase.
+        type: string
+        default: squash
+      own_workflows:
+        description: Comma-separated workflow names of the review loop itself; never counted as CI.
+        type: string
+        default: Review Loop,Review Loop Sweep,Dependabot Merge
+      pr_number:
+        description: Evaluate only this pull request number. Empty means every open Dependabot PR.
+        type: string
+        default: ""
+      dry_run:
+        description: Evaluate only; merge nothing.
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  review-loop-dependabot-merge:
+    name: review-loop-dependabot-merge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      issues: read
+      pull-requests: write
+      statuses: read
+    concurrency:
+      group: review-loop-dependabot-merge-${{ github.repository }}
+      cancel-in-progress: false
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Fetch the pinned gate code
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_REPOSITORY: ${{ inputs.gate_repository }}
+          GATE_REF: ${{ inputs.gate_ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$GATE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "review-loop: gate_repository must be owner/name" >&2
+            exit 1
+          fi
+          if ! [[ "$GATE_REF" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "review-loop: gate_ref must be a full lowercase commit SHA" >&2
+            exit 1
+          fi
+
+          askpass="$RUNNER_TEMP/review-loop-askpass.sh"
+          cleanup() {
+            rm -f "$askpass"
+          }
+          trap cleanup EXIT
+          cat >"$askpass" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' x-access-token ;;
+            *Password*) printf '%s\n' "$GH_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod 700 "$askpass"
+
+          git init -q gate
+          git -C gate remote add origin "https://github.com/${GATE_REPOSITORY}.git"
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git -C gate -c credential.helper= fetch -q --depth=1 --no-tags --no-recurse-submodules origin "$GATE_REF"
+          unset GH_TOKEN
+          rm -f "$askpass"
+          git -C gate checkout -q --detach FETCH_HEAD
+          test "$(git -C gate rev-parse HEAD)" = "$GATE_REF"
+          if git -C gate config --local --get-regexp '(^credential\.|\.extraheader$)' >/dev/null; then
+            echo "credential material persisted in gate repository config" >&2
+            exit 1
+          fi
+
+      - name: Evaluate and merge Dependabot PRs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_LOOP_BLOCK_ON: ${{ inputs.block_on }}
+          REVIEW_LOOP_MERGE_METHOD: ${{ inputs.merge_method }}
+          REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
+          REVIEW_LOOP_DRY_RUN: ${{ inputs.dry_run }}
+          REVIEW_LOOP_PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          args=(dependabot-merge)
+          if [ -n "$REVIEW_LOOP_PR_NUMBER" ]; then
+            if ! [[ "$REVIEW_LOOP_PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]]; then
+              echo "review-loop-dependabot: pr_number must be a positive integer" >&2
+              exit 1
+            fi
+            args+=(--pr "$REVIEW_LOOP_PR_NUMBER")
+          fi
+          /usr/bin/python3 -I -S -B gate/ops/review-loop-gate/run_gate.py "${args[@]}"
