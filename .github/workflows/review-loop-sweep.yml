@@ -117,6 +117,7 @@ jobs:
           SH
           chmod 700 "$askpass"
 
+          rm -rf gate
           git init -q gate
           git -C gate remote add origin "https://github.com/${GATE_REPOSITORY}.git"
           GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
