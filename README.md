@@ -43,6 +43,12 @@
 
    不要写 `secrets: inherit`。
 
+## 选择 runner
+
+三个可复用 workflow（gate、sweep、dependabot-merge）都接受可选输入 `runs_on`：一个 JSON 值，经 `fromJSON` 用作 job 的 `runs-on`。默认 `'"ubuntu-24.04"'`（GitHub 托管 runner），现有调用方无需任何改动。
+
+改用 self-hosted runner 时传入标签数组，例如 `runs_on: '["self-hosted","linux"]'`。该 runner 须具备：`/usr/bin/python3`、`git`、`bash`，以及到 `api.github.com`、`github.com` 和接收端 URL 所在主机的出站 HTTPS。
+
 ## 必要条件
 
 - 调用方触发器只用 `pull_request`、`issue_comment`、`workflow_run`，**不用 `pull_request_target`**；模板不检出 PR 代码。

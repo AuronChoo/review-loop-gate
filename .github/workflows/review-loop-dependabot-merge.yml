@@ -36,13 +36,17 @@ on:
         description: Evaluate only; merge nothing.
         type: boolean
         default: false
+      runs_on:
+        description: 'JSON value for the job''s runs-on, read with fromJSON. Default "ubuntu-24.04" (a GitHub-hosted runner). A self-hosted caller passes a JSON array of labels, e.g. ["self-hosted","linux"].'
+        type: string
+        default: '"ubuntu-24.04"'
 
 permissions: {}
 
 jobs:
   review-loop-dependabot-merge:
     name: review-loop-dependabot-merge
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: 5
     permissions:
       actions: read

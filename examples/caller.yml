@@ -14,6 +14,8 @@ jobs:
       gate_repository: <GATE_REPOSITORY>
       gate_ref: <GATE_SHA_40_HEX>
       owner: <OWNER_SLUG>
+      # 可选：job 的 runner（JSON，经 fromJSON）。省略即 GitHub 托管的 "ubuntu-24.04"。
+      # runs_on: '["self-hosted","linux"]'
     secrets:
       REVIEW_LOOP_WEBHOOK: ${{ secrets.REVIEW_LOOP_WEBHOOK }}
       REVIEW_LOOP_WEBHOOK_KEY: ${{ secrets.REVIEW_LOOP_WEBHOOK_KEY }}
