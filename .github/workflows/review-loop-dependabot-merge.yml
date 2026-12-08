@@ -58,6 +58,7 @@ jobs:
     concurrency:
       group: review-loop-dependabot-merge-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
