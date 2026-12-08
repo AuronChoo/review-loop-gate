@@ -23,6 +23,10 @@ on:
         description: Comma-separated slugs copied on the notification, each matching ^[a-z][a-z0-9-]{0,31}$.
         type: string
         default: ""
+      runs_on:
+        description: 'JSON value for the job''s runs-on, read with fromJSON. Default "ubuntu-24.04" (a GitHub-hosted runner). A self-hosted caller passes a JSON array of labels, e.g. ["self-hosted","linux"].'
+        type: string
+        default: '"ubuntu-24.04"'
     secrets:
       REVIEW_LOOP_WEBHOOK:
         description: Receiver URL. Missing means "log and skip".
@@ -39,7 +43,7 @@ permissions: {}
 jobs:
   review-loop-gate:
     name: review-loop-gate
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: 5
     permissions:
       actions: read
@@ -51,6 +55,7 @@ jobs:
     concurrency:
       group: review-loop-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
       cancel-in-progress: false
+      queue: max
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
@@ -86,6 +91,7 @@ jobs:
           SH
           chmod 700 "$askpass"
 
+          rm -rf gate
           git init -q gate
           git -C gate remote add origin "https://github.com/${GATE_REPOSITORY}.git"
           GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \

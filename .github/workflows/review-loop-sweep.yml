@@ -50,6 +50,10 @@ on:
         description: Plan only; post nothing and write nothing.
         type: boolean
         default: false
+      runs_on:
+        description: 'JSON value for the job''s runs-on, read with fromJSON. Default "ubuntu-24.04" (a GitHub-hosted runner). A self-hosted caller passes a JSON array of labels, e.g. ["self-hosted","linux"].'
+        type: string
+        default: '"ubuntu-24.04"'
     secrets:
       REVIEW_LOOP_WEBHOOK:
         description: Receiver URL. Missing means "plan and skip".
@@ -66,7 +70,7 @@ permissions: {}
 jobs:
   review-loop-sweep:
     name: review-loop-sweep
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: 10
     permissions:
       actions: read
@@ -78,6 +82,7 @@ jobs:
     concurrency:
       group: review-loop-sweep-${{ github.repository }}
       cancel-in-progress: false
+      queue: max
     env:
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
@@ -113,6 +118,7 @@ jobs:
           SH
           chmod 700 "$askpass"
 
+          rm -rf gate
           git init -q gate
           git -C gate remote add origin "https://github.com/${GATE_REPOSITORY}.git"
           GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
