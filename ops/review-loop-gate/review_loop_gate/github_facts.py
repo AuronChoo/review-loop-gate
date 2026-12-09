@@ -56,6 +56,7 @@ def comments(items):
     return [
         {
             "actor": (item.get("user") or {}).get("login"),
+            "actor_type": (item.get("user") or {}).get("type"),
             "body": item.get("body"),
             "created_at": item.get("created_at"),
             "updated_at": item.get("updated_at"),

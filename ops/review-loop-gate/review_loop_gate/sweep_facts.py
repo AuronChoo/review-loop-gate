@@ -2,7 +2,9 @@
 
 import datetime
 import re
+from urllib.parse import quote
 
+from .dependabot_merge import DEPENDABOT_LOGIN, is_dependabot
 from .github_facts import ApiError, gather_facts, paged
 from .marker import CODEX_LOGIN, MARKER, parse_review_state, sha_eq
 from . import model
@@ -14,6 +16,7 @@ MAX_OPEN_PRS = 50
 _RECEIPT_RE = re.compile(r"\*\*Reviewed commit:\*\*\s*`([0-9a-fA-F]{7,64})`")
 _REQUEST_RE = re.compile(r"(?i)(?:^|\s)@codex\s+(?:security\s+)?review\b")
 _P1_RE = re.compile(r"!\[P1 Badge\]")
+_REBASE_RE = re.compile(r"(?i)(?:^|\s)@dependabot\s+(?:rebase|recreate)\b")
 
 
 def epoch(value):
@@ -30,11 +33,53 @@ def epoch(value):
     return int(stamp.timestamp())
 
 
-def open_prs(api_get, repo):
+def open_prs(api_get, repo, now=None):
+    """(PR numbers in this sweep's window, count outside it), oldest first.
+
+    More than MAX_OPEN_PRS open PRs split into windows of MAX_OPEN_PRS; the window index is the sweep
+    hour modulo the window count, so hourly sweeps cover every open PR once per cycle instead of always
+    the oldest ones. Without `now` the first window is used.
+    """
     items = paged(api_get, "/repos/%s/pulls?state=open&sort=created&direction=asc" % repo)
     nums = [p.get("number") for p in items if isinstance(p, dict)]
     nums = [n for n in nums if isinstance(n, int) and not isinstance(n, bool) and n > 0]
-    return nums[:MAX_OPEN_PRS], max(0, len(nums) - MAX_OPEN_PRS)
+    windows = max(1, -(-len(nums) // MAX_OPEN_PRS))
+    index = (int(now) // 3600) % windows if isinstance(now, (int, float)) else 0
+    window = nums[index * MAX_OPEN_PRS : (index + 1) * MAX_OPEN_PRS]
+    return window, len(nums) - len(window)
+
+
+def rebase_requests(comments):
+    """When a non-bot user asked Dependabot to rebase or recreate: '@dependabot rebase|recreate' as a command."""
+    times = [
+        epoch(c.get("created_at"))
+        for c in comments
+        if c.get("actor_type") != "Bot"
+        and isinstance(c.get("actor"), str)
+        and not c["actor"].endswith("[bot]")
+        and isinstance(c.get("body"), str)
+        and _REBASE_RE.search(c["body"])
+    ]
+    return sorted(t for t in times if t is not None)
+
+
+def dependabot_comment_at(comments):
+    """Latest comment by the Dependabot bot, or None."""
+    times = [epoch(c.get("created_at")) for c in comments if c.get("actor") == DEPENDABOT_LOGIN]
+    times = [t for t in times if t is not None]
+    return max(times) if times else None
+
+
+def behind_by(api_get, repo, base_ref, head):
+    """Commits the head lacks from its base branch; None when unknown (no base, API failure, odd payload)."""
+    if not isinstance(base_ref, str) or not base_ref:
+        return None
+    try:
+        data = api_get("/repos/%s/compare/%s...%s" % (repo, quote(base_ref, safe="/"), head))
+    except ApiError:
+        return None
+    value = data.get("behind_by") if isinstance(data, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 def _codex_marker(comments):
@@ -247,6 +292,8 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None):
     facts["mergeable"] = raw.get("mergeable") if isinstance(raw.get("mergeable"), bool) else None
     facts["labels"] = [l.get("name") for l in raw.get("labels") or [] if isinstance(l, dict)]
     facts["body"] = raw.get("body") if isinstance(raw.get("body"), str) else ""
+    facts["created_at"] = epoch(raw.get("created_at"))
+    facts["behind_by"] = None
     head = facts.get("head_sha")
     if facts["pr_state"] != "open" or facts["from_fork"] or not isinstance(head, str):
         return facts
@@ -254,7 +301,13 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None):
     statuses = paged(api_get, "/repos/%s/commits/%s/statuses" % (repo, head))
     facts["ledger"] = ledger(statuses)
     facts["gate_sent"] = gate_sent(statuses)
-    if facts["draft"]:
+    comments = facts.get("comments") or []
+    facts["rebase_requests"] = rebase_requests(comments)
+    facts["dependabot_comment_at"] = dependabot_comment_at(comments)
+    dependabot = is_dependabot(facts.get("author"))
+    if dependabot:
+        facts["behind_by"] = behind_by(api_get, repo, facts.get("base_ref"), head)
+    if facts["draft"] and not dependabot:
         return facts
     commits = paged(api_get, "/repos/%s/pulls/%d/commits" % (repo, pr))
     full = [c.get("sha").lower() for c in commits if isinstance(c, dict) and isinstance(c.get("sha"), str)]
@@ -262,7 +315,9 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None):
     facts["commits_meta"] = commits_meta(commits)
     runs = paged(api_get, "/repos/%s/commits/%s/check-runs" % (repo, head), key="check_runs")
     facts["head_pushed_at"] = pushed_at(head_commit, runs)
-    comments = facts.get("comments") or []
+    if facts["draft"]:
+        # Draft Dependabot PR: only the head timing is needed, so a newer push answers a rebase request.
+        return facts
     marker, marker_at = _codex_marker(comments)
     facts["marker"], facts["marker_updated_at"] = marker, marker_at
     reviews = paged(api_get, "/repos/%s/pulls/%d/reviews" % (repo, pr))
