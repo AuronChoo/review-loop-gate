@@ -79,7 +79,7 @@ class PublishableTests(unittest.TestCase):
             ("http://build-box:8080/x", {"build-box"}),                      # one label, with a scheme
             ("https://api.github.com.evil.example.net/", {"api.github.com.evil.example.net"}),  # suffix added
             ("https://evil-api.github.com/", {"evil-api.github.com"}),      # label added in front
-            ("connect to box.tail1a2b3c.ts.net now", {"box.tail1a2b3c.ts.net"}),  # no scheme
+            ("connect to box.example.ts.net now", {"box.example.ts.net"}),  # no scheme
             ("ssh build.corp", {"build.corp"}),
             ("https://github.com/${GATE_REPOSITORY}.git", {"github.com"}),
             ("see run_gate.py and README.md", set()),
