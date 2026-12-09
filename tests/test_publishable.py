@@ -1,4 +1,4 @@
-"""The whole tree stays publishable: no host, address, home path or e-mail; a standard-library runtime."""
+"""The whole tree stays publishable: only placeholder hosts, no address, home path or e-mail; a standard-library runtime."""
 
 import ast
 import pathlib
@@ -10,22 +10,34 @@ PKG = ROOT / "ops" / "review-loop-gate"
 RUNTIME = [PKG / "run_gate.py"] + sorted((PKG / "review_loop_gate").glob("*.py"))
 TEXT_SUFFIXES = {".py", ".yml", ".yaml", ".md", ".txt"}
 
-# Placeholder hosts that the tests and the documents may use.
-ALLOWED_HOSTS = (
-    r"github\.com/\$\{", r"github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/security/advisories", r"api\.github\.com",
-    r"[a-z]+\.example\.invalid", r"127\.0\.0\.1:%d", r"example\.(?:com|org)",
-    r"chatgpt\.com/codex/",  # a link in the text of a Codex review comment, copied into a fixture
-)
+# Every host name in the tree must be one of these, as a whole name: no extra label before or after.
+ALLOWED_HOSTS = frozenset({
+    "github.com", "api.github.com",       # the public service that the gate reads
+    "chatgpt.com",                        # a link in the text of a Codex review comment, copied into a fixture
+    "example.com", "example.org",         # reserved for documentation
+    "127.0.0.1",                          # the loopback servers of the transport tests
+    "hook.invalid",                       # test receivers below the reserved .invalid name
+    "hooks.example.invalid", "origin.example.invalid", "elsewhere.example.invalid",
+})
+SUFFIXES = "com|net|org|io|dev|app|ai|sh|cloud|internal|local|lan|corp|invalid"
 PATTERNS = [
     ("e-mail address", re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")),
     ("IP address", re.compile(r"\b(?!127\.0\.0\.1\b)(?:\d{1,3}\.){3}\d{1,3}\b")),
-    ("tailnet host", re.compile(r"\.ts\.net\b", re.I)),
     ("home path", re.compile(r"/Users/[A-Za-z0-9]|/home/[A-Za-z0-9]")),
-    ("URL", re.compile(r"https?://(?!%s)[A-Za-z0-9]" % "|".join(ALLOWED_HOSTS))),
 ]
-# Files whose own text holds the patterns or their test samples.
-PATTERN_FILES = {"tests/test_publishable.py", "tests/test_sweep.py", "tests/test_dependabot_merge.py",
-                 "tests/test_merge_notify.py"}
+# A host with a scheme, whatever its last label is.
+URL_HOST = re.compile(r"https?://([A-Za-z0-9.-]+)")
+# A host with no scheme: at least 2 labels and a common last label.
+BARE_HOST = re.compile(r"(?<![A-Za-z0-9_.@/-])((?:[A-Za-z0-9-]+\.)+(?:%s))(?![A-Za-z0-9_-]|\.[A-Za-z0-9])" % SUFFIXES, re.I)
+SELF = "tests/test_publishable.py"  # holds the samples that make the patterns fire
+
+
+def hosts(text):
+    found = {m.group(1).rstrip(".").lower() for m in URL_HOST.finditer(text)}
+    found |= {m.group(1).lower() for m in BARE_HOST.finditer(text)}
+    return found
+
+
 STDLIB = frozenset({"argparse", "datetime", "hashlib", "hmac", "json", "os", "re", "sys", "time", "urllib"})
 
 
@@ -43,30 +55,38 @@ class PublishableTests(unittest.TestCase):
         self.assertIn("review_loop_gate/marker.py", names)
         self.assertGreaterEqual(len(names), 12)
 
-    def test_no_host_address_home_path_or_email(self):
+    def test_no_address_home_path_or_email(self):
         seen = 0
         for rel, text in tracked_text_files():
-            if rel in PATTERN_FILES:
+            if rel == SELF:
                 continue
             seen += 1
             for label, pattern in PATTERNS:
                 self.assertEqual(pattern.findall(text), [], "%s: %s" % (rel, label))
         self.assertGreater(seen, 20)
 
+    def test_every_host_name_is_an_allowed_placeholder(self):
+        for rel, text in tracked_text_files():
+            if rel != SELF:
+                self.assertEqual(sorted(hosts(text) - ALLOWED_HOSTS), [], rel)
+
     def test_patterns_fire(self):
-        samples = {
-            "e-mail address": "a.b@example.org",
-            "IP address": "10.1.2.3",
-            "tailnet host": "box.tail1a2b3c.ts.net",
-            "home path": "/home/x",
-            "URL": "https://hooks.example.net/x",
-        }
+        samples = {"e-mail address": "a.b@example.org", "IP address": "10.1.2.3", "home path": "/home/x"}
         for label, pattern in PATTERNS:
             self.assertTrue(pattern.search(samples[label]), label)
-        url = dict(PATTERNS)["URL"]
-        for allowed in ("https://github.com/${GATE_REPOSITORY}.git", "https://api.github.com/repos/x/y",
-                        "https://hooks.example.invalid/review-loop", "http://127.0.0.1:%d"):
-            self.assertIsNone(url.search(allowed), allowed)
+        for text, want in (
+            ("https://hooks.example.net/x", {"hooks.example.net"}),
+            ("http://build-box:8080/x", {"build-box"}),                      # one label, with a scheme
+            ("https://api.github.com.evil.example.net/", {"api.github.com.evil.example.net"}),  # suffix added
+            ("https://evil-api.github.com/", {"evil-api.github.com"}),      # label added in front
+            ("connect to box.tail1a2b3c.ts.net now", {"box.tail1a2b3c.ts.net"}),  # no scheme
+            ("ssh build.corp", {"build.corp"}),
+            ("https://github.com/${GATE_REPOSITORY}.git", {"github.com"}),
+            ("see run_gate.py and README.md", set()),
+        ):
+            self.assertEqual(hosts(text), want, text)
+            self.assertEqual(bool(hosts(text) - ALLOWED_HOSTS), text not in ("https://github.com/${GATE_REPOSITORY}.git",
+                                                                        "see run_gate.py and README.md"), text)
 
     def test_runtime_is_ascii(self):
         for path in RUNTIME:

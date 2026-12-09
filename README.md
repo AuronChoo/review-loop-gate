@@ -32,7 +32,7 @@
 python3 -I -S -B -m unittest discover -s tests -p 'test_*.py'
 ```
 
-`tests/test_publishable.py` 拦截主机名、IP 地址、home 路径与电邮地址。内部名称清单不能公开，所以不在本 repo；维护者在提 PR 前用私有清单另扫一次。
+`tests/test_publishable.py` 拦截白名单以外的主机名（带 scheme 的 URL，以及不带 scheme、以常见后缀结尾的名称）、IP 地址、home 路径与电邮地址。它认不出其他形式的名称。内部名称清单不能公开，所以不在本 repo；维护者在提 PR 前用私有清单另扫一次。
 
 ## 用法
 

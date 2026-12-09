@@ -15,6 +15,7 @@ from review_loop_gate.signature import ENVELOPE_SCHEMA, unwrap, verify, wrap
 class Harness:
 
     def __init__(self, url=None, key=None, **fake):
+        self.now = 1_800_000_000  # a fixed signing time: no test reads the wall clock
         self.url = runtime_webhook_url() if url is None else url
         self.key = runtime_signing_key() if key is None else key
         self.wkey = runtime_webhook_key()
@@ -37,6 +38,7 @@ class Harness:
             lambda url, body, headers: self.http("POST", url, headers, body)[0],
             signing_key=self.key,
             webhook_key=self.wkey,
+            now=self.now,
         )
 
 
@@ -96,6 +98,19 @@ class DedupTests(unittest.TestCase):
         self.assertEqual(h.http.posts[0][1], h.http.posts[1][1])
         self.assertEqual(h.run(notify())["outcome"], "duplicate")
         self.assertEqual(len(h.http.posts), 2)
+
+    def test_a_retry_at_a_later_time_keeps_the_payload_and_the_event_id(self):
+        h = Harness()
+        h.http.fail.add("status_write")
+        with self.assertRaises(DeliveryError):
+            h.run(notify())
+        h.http.fail.clear()
+        h.now += 90
+        self.assertEqual(h.run(notify())["outcome"], "posted")
+        first, second = (b for _h, b in h.http.posts)
+        self.assertNotEqual(first, second)  # the signed time differs
+        self.assertEqual(sent_payload(first), sent_payload(second))
+        self.assertEqual(sent_payload(first)["event_id"], sent_payload(second)["event_id"])
 
     def test_post_failure_records_nothing_so_the_retry_still_posts(self):
         for mode in ("webhook", "webhook_500"):
@@ -226,12 +241,12 @@ class SecretSafetyTests(unittest.TestCase):
         env = json.loads(body)
         self.assertEqual(sorted(env), ["payload", "schema", "signature", "timestamp"])
         self.assertEqual((env["schema"], env["timestamp"], env["signature"]), (ENVELOPE_SCHEMA, ts, sig))
-        reason, payload = unwrap(body, h.key)
+        reason, payload = unwrap(body, h.key, now=h.now)
         self.assertEqual(reason, "ok")
         self.assertEqual(payload, encode(build_payload(rec)))
-        self.assertEqual(verify(payload, h.key, ts, sig), "ok")
-        self.assertEqual(unwrap(body, runtime_signing_key()), ("bad_signature", None))
-        self.assertEqual(unwrap(body, h.wkey), ("bad_signature", None))
+        self.assertEqual(verify(payload, h.key, ts, sig, now=h.now), "ok")
+        self.assertEqual(unwrap(body, runtime_signing_key(), now=h.now), ("bad_signature", None))
+        self.assertEqual(unwrap(body, h.wkey, now=h.now), ("bad_signature", None))
         self.assertEqual(headers["X-Review-Loop-Event-Id"], out["event_id"])
         self.assertEqual(headers["Content-Type"], "application/json")
         self.assertNotIn(h.key, json.dumps(out))

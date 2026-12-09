@@ -112,12 +112,12 @@ def _bind_refused():
             probe.bind(("127.0.0.1", 0))
         finally:
             probe.close()
-    except PermissionError:
+    except OSError:  # PermissionError in a sandbox; other errors when the host has no IPv4 loopback
         return True
     return False
 
 
-@unittest.skipIf(_bind_refused(), "this sandbox refuses to bind 127.0.0.1")
+@unittest.skipIf(_bind_refused(), "this host cannot bind 127.0.0.1")
 class RedirectTests(unittest.TestCase):
     def setUp(self):
         self.sink = Server(self, Sink)

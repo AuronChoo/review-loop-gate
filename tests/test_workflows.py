@@ -9,7 +9,10 @@ WF = ROOT / ".github" / "workflows"
 SECRETS = ("REVIEW_LOOP_WEBHOOK", "REVIEW_LOOP_WEBHOOK_KEY", "REVIEW_LOOP_SIGNING_KEY")
 SECRET_LINE = re.compile(r"^\s+([A-Z_]+): \$\{\{ secrets\.([A-Z_]+) \}\}$", re.M)
 REUSABLE = ("review-loop-gate.yml", "review-loop-sweep.yml", "review-loop-dependabot-merge.yml")
-EXAMPLES = ("caller.yml", "sweep-caller.yml", "dependabot-merge-caller.yml")
+# Example caller -> the secrets that it must pass, in order. The Dependabot merge takes none.
+EXAMPLES = {"caller.yml": SECRETS, "sweep-caller.yml": SECRETS, "dependabot-merge-caller.yml": ()}
+# Every way to read a secret in an expression: secrets.NAME, secrets['NAME'], secrets[...], secrets.*
+SECRET_READ = re.compile(r"\bsecrets(?:\.([A-Za-z_*][A-Za-z0-9_]*)|\s*\[)")
 TEST_COMMAND = "python3 -I -S -B -m unittest discover -s tests -p 'test_*.py'"
 
 
@@ -58,6 +61,7 @@ class ReusableWorkflowTests(unittest.TestCase):
         self.assertEqual(re.findall(r"^      ([A-Z_]+):$", declared, re.M), list(SECRETS))
         decide_at, deliver_at = gate.index("- name: Decide"), gate.index("- name: Deliver")
         self.assertNotIn("secrets.", gate[:decide_at])
+        self.assertEqual([m.group(1) for m in SECRET_READ.finditer(gate[decide_at:deliver_at])], ["REVIEW_LOOP_WEBHOOK"])
         self.assertEqual(re.findall(r"secrets\.[A-Z_]+ \}\}", gate[decide_at:deliver_at]), [])
         self.assertEqual(re.findall(r"secrets\.(REVIEW_LOOP_[A-Z_]+) !=", gate[decide_at:deliver_at]), ["REVIEW_LOOP_WEBHOOK"])
         deliver = gate[deliver_at:]
@@ -71,6 +75,33 @@ class ReusableWorkflowTests(unittest.TestCase):
         for line in declared.splitlines():
             self.assertNotRegex(line, r"https?://")
 
+    def test_secrets_are_read_only_by_name_with_the_dot_form(self):
+        for bad in ("secrets['REVIEW_LOOP_SIGNING_KEY']", 'secrets["X"]', "secrets[format('{0}', 'X')]", "secrets.*",
+                    "toJSON(secrets)"):
+            hits = [m.group(1) for m in SECRET_READ.finditer(bad)]
+            self.assertTrue(hits == [None] or hits == ["*"] or "toJSON(secrets)" in bad, bad)
+        for name in REUSABLE:
+            text = read(WF / name)
+            self.assertNotIn("toJSON(secrets", text.replace(" ", ""), name)
+            self.assertNotRegex(text, r"\(\s*secrets\s*\)", name)
+            for match in SECRET_READ.finditer(text):
+                self.assertIn(match.group(1), SECRETS, "%s: %s" % (name, match.group(0)))
+
+    def test_sweep_declares_the_three_secrets_and_reads_them_in_one_step(self):
+        sweep = read(WF / "review-loop-sweep.yml")
+        declared = sweep[sweep.index("    secrets:"):sweep.index("\npermissions:")]
+        self.assertEqual(re.findall(r"^      ([A-Z_]+):$", declared, re.M), list(SECRETS))
+        reads = [m.start() for m in SECRET_READ.finditer(sweep)]
+        steps = [m.start() for m in re.finditer(r"(?m)^      - ", sweep)]
+        owners = {max(s for s in steps if s < at) for at in reads}
+        self.assertEqual(len(owners), 1)
+        self.assertEqual(len(reads), 6)
+
+    def test_dependabot_merge_takes_no_secret(self):
+        text = read(WF / "review-loop-dependabot-merge.yml")
+        self.assertEqual(SECRET_READ.findall(text), [])
+        self.assertNotRegex(text, r"(?m)^    secrets:")
+
     def test_no_reusable_workflow_prints_a_secret_value(self):
         for name in REUSABLE:
             self.assertNotRegex(read(WF / name), r"echo .*\$REVIEW_LOOP_(WEBHOOK|WEBHOOK_KEY|SIGNING_KEY)\b", name)
@@ -78,8 +109,11 @@ class ReusableWorkflowTests(unittest.TestCase):
 
 class ExampleCallerTests(unittest.TestCase):
     def test_examples_pin_a_full_sha_placeholder_and_pass_named_secrets(self):
-        for name in EXAMPLES:
+        self.assertEqual(sorted(p.name for p in (ROOT / "examples").glob("*.yml")), sorted(EXAMPLES))
+        for name, wanted in EXAMPLES.items():
             text = read(ROOT / "examples" / name)
+            self.assertEqual([left for left, _ in SECRET_LINE.findall(text)], list(wanted), name)
+            self.assertEqual([m.group(1) for m in SECRET_READ.finditer(text)], list(wanted), name)
             for banned in ("secrets: inherit", "pull_request_target", "@main"):
                 self.assertNotIn(banned, text, "%s: %s" % (name, banned))
             self.assertIn("permissions: {}", text, name)
@@ -93,6 +127,8 @@ class ExampleCallerTests(unittest.TestCase):
 class TestWorkflowTests(unittest.TestCase):
     def test_tests_run_read_only_with_no_secret(self):
         text = read(WF / "tests.yml")
+        self.assertIn("\non:\n  pull_request:\n    branches: [main]\n  push:\n    branches: [main]\n", text)
+        self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):\n    branches: \[main\]$", text), ["pull_request", "push"])
         self.assertIn("\npermissions:\n  contents: read\n", text)
         self.assertIn("persist-credentials: false", text)
         self.assertRegex(text, r"uses: actions/checkout@[0-9a-f]{40} ")
