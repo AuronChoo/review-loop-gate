@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import pathlib
@@ -190,9 +192,9 @@ class Classify(unittest.TestCase):
         self.assertEqual(types(f), ["findings_unaddressed"])
         f = facts(marker=marker(), p1_open=1, marker_updated_at=NOW - 2 * H)
         self.assertEqual(types(f), [])
-        # no open P1: unchanged
+        # no open P1 and no usable marker on the head: findings unknown, so no landing instruction
         f = facts(marker=None, reviewed=three, p1_open=0, head_pushed_at=NOW - 6 * H)
-        self.assertEqual(types(f), ["ready_unmerged"])
+        self.assertEqual(types(f), [])
 
     def test_findings_at_cap(self):
         three = ["1" * 40, "2" * 40, HEAD]
@@ -219,8 +221,9 @@ class Classify(unittest.TestCase):
         self.assertEqual(types(facts(tier=2), cfg(approval_tiers="L2,L3")), ["approval_needed"])
 
     def test_receipt_without_marker_counts_as_done(self):
+        # done: no new Codex request; but without a marker on the head the findings are unknown, so no landing
         f = facts(marker=marker(OLD), reviewed=[OLD, HEAD], head_pushed_at=NOW - 6 * H)
-        self.assertEqual(types(f), ["ready_unmerged"])
+        self.assertEqual(types(f), [])
 
 
 class Ledger(unittest.TestCase):
@@ -505,8 +508,12 @@ class EndToEnd(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.plan = os.path.join(self.tmp.name, "plan.json")
         self.gh = FakeGitHub()
+        # keep run_gate's stdout out of the test report so the unittest summary stays last
+        self.quiet = contextlib.redirect_stdout(io.StringIO())
+        self.quiet.__enter__()
 
     def tearDown(self):
+        self.quiet.__exit__(None, None, None)
         self.tmp.cleanup()
 
     def run_plan(self, **kw):

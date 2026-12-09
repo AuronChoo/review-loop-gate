@@ -44,6 +44,9 @@ TYPES = {
     "round_cap_new_head": (ESCALATE, ONCE),
     "over_round_cap": (ESCALATE, ONCE),
     "approval_needed": (ESCALATE, ONCE),
+    "dependabot_behind": (OWNER, REMIND),
+    "dependabot_unresponsive": (OWNER, REMIND),
+    "dependabot_stale": (OWNER, REMIND),
     "owner_unresponsive": (SUPERVISOR, ONCE),
 }
 
@@ -61,6 +64,9 @@ SUMMARY = {
     "round_cap_new_head": "round cap reached and a new head waits for review; another round needs approval",
     "over_round_cap": "Codex reviewed more heads than the round cap allows",
     "approval_needed": "ready to merge, but its risk tier needs human approval",
+    "dependabot_behind": "Dependabot PR is behind its base branch; ask Dependabot to rebase it",
+    "dependabot_unresponsive": "a rebase or recreate request to Dependabot got no new commit and no reply",
+    "dependabot_stale": "Dependabot PR has been open longer than the stale limit; land it or close it",
     "owner_unresponsive": "the owner bot did not act on the last reminders",
 }
 
@@ -78,6 +84,8 @@ DEFAULTS = {
     "remind_every_hours": 12,
     "max_reminders": 2,
     "max_events": 20,
+    "dependabot_response_hours": 6,
+    "dependabot_stale_days": 30,
 }
 LIMITS = {
     "codex_wait_minutes": (10, 1440),
@@ -90,6 +98,8 @@ LIMITS = {
     "remind_every_hours": (1, 168),
     "max_reminders": (1, 10),
     "max_events": (1, 100),
+    "dependabot_response_hours": (1, 168),
+    "dependabot_stale_days": (1, 365),
 }
 
 _TIER_RE = re.compile(r"\AL([0-3])\Z")
@@ -180,13 +190,58 @@ def _age(now, ts):
     return None if not isinstance(ts, (int, float)) else max(0, int(now - ts))
 
 
+def dependabot_flags(f, now, cfg):
+    """{"behind": bool|None, "rebase_unanswered": bool, "stale_30d": bool} for an open Dependabot PR, else None.
+
+    behind is None when the compare API could not be read: unknown is never counted as behind. A rebase
+    or recreate request is answered by a later head push or a later Dependabot comment.
+    """
+    if f.get("pr_state") != "open" or not is_dependabot(f.get("author")):
+        return None
+    behind = f.get("behind_by")
+    behind = behind > 0 if isinstance(behind, int) and not isinstance(behind, bool) else None
+    answers = [x for x in (f.get("head_pushed_at"), f.get("dependabot_comment_at")) if isinstance(x, (int, float))]
+    wait = cfg.t["dependabot_response_hours"] * 3600
+    unanswered = any(
+        isinstance(r, (int, float)) and now - r > wait and not any(a > r for a in answers)
+        for r in f.get("rebase_requests") or []
+    )
+    created = f.get("created_at")
+    stale = isinstance(created, (int, float)) and now - created > cfg.t["dependabot_stale_days"] * 86400
+    return {"behind": behind, "rebase_unanswered": unanswered, "stale_30d": stale}
+
+
+def _dependabot_candidates(f, now, cfg):
+    flags = dependabot_flags(f, now, cfg)
+    if flags is None:
+        return []
+    out = []
+    if flags["behind"] is True:
+        out.append(("dependabot_behind", _age(now, f.get("head_pushed_at")) or 0))
+    if flags["rebase_unanswered"]:
+        asked = [r for r in f.get("rebase_requests") or [] if isinstance(r, (int, float))]
+        out.append(("dependabot_unresponsive", _age(now, min(asked)) or 0))
+    if flags["stale_30d"]:
+        out.append(("dependabot_stale", _age(now, f.get("created_at"))))
+    return out
+
+
 def classify(f, now, cfg):
-    """Candidate (type, age_seconds) pairs in priority order, before the ledger is applied."""
+    """Candidate (type, age_seconds) pairs in priority order, before the ledger is applied.
+
+    Dependabot flags come after every review/CI/landing candidate, so they only get the slot when
+    nothing earlier is due.
+    """
     head = f.get("head_sha")
     if f.get("pr_state") != "open" or f.get("from_fork") is not False:
         return []
     if not isinstance(head, str) or not FULL_SHA_RE.match(head.lower()):
         return []
+    return _review_candidates(f, now, cfg) + _dependabot_candidates(f, now, cfg)
+
+
+def _review_candidates(f, now, cfg):
+    head = f["head_sha"]
     t = cfg.t
     hour = 3600
     if f.get("draft") is not False:
@@ -231,13 +286,22 @@ def classify(f, now, cfg):
     age = _age(now, done_at)
     if age is None:
         return out
-    flags = {k: marker.get(k) for k in ("has_any_findings", "has_unresolved_findings")} if on_head else {}
+    unresolved = marker.get("has_unresolved_findings") if on_head else None
     p1_open = (f.get("p1_open") or 0) > 0
-    if flags.get("has_unresolved_findings") is True or p1_open:
-        if rounds >= cap:
-            out.append(("round_cap_p1", age) if p1_open else ("round_cap_reached", age))
-        elif age >= t["findings_hours"] * hour:
-            out.append(("findings_unaddressed", age))
+    cap_findings = False
+    if unresolved is True or p1_open:
+        if rounds < cap:
+            if age >= t["findings_hours"] * hour:
+                out.append(("findings_unaddressed", age))
+            return out
+        if p1_open:
+            out.append(("round_cap_p1", age))
+            return out
+        cap_findings = True
+    elif unresolved is not False:
+        # Codex finished the head (a review or receipt) but no usable marker is on it, so whether its
+        # findings are resolved is unknown. Most conservative choice: say nothing about landing or CI
+        # (no ready_unmerged, approval_needed or round_cap_reached); an open P1 was handled above.
         return out
     ci = f.get("ci")
     if ci == model.CI_RED:
@@ -247,6 +311,10 @@ def classify(f, now, cfg):
     if ci not in (model.CI_GREEN, model.CI_NONE):
         if age >= t["ci_stuck_hours"] * hour:
             out.append(("ci_stuck", age))
+        return out
+    if cap_findings:
+        # Only once CI is green or absent: accept the remaining non-P1 findings at the cap and land.
+        out.append(("round_cap_reached", age))
         return out
     if f.get("mergeable") is False:
         if age >= t["conflict_hours"] * hour:
@@ -294,7 +362,7 @@ def event_id(repo, pr, head_sha, kind, slot, attempt):
     return out
 
 
-def build_event(f, kind, slot, attempt, age, cfg, repo):
+def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None):
     audience = TYPES[kind][0]
     head = f["head_sha"].lower()
     tier = f.get("tier")
@@ -325,6 +393,7 @@ def build_event(f, kind, slot, attempt, age, cfg, repo):
         "ci": f.get("ci"),
         "findings": findings,
         "codex": {"status": marker.get("status") if on_head else None, "on_head": bool(on_head)},
+        "dependabot": dependabot,
         "age_minutes": int((age or 0) // 60),
         "attempt": int(attempt) + 1,
         "summary": "%s #%d @ %s: %s." % (repo, f["pr"], head[:12], text),
@@ -333,14 +402,15 @@ def build_event(f, kind, slot, attempt, age, cfg, repo):
 
 def plan_pr(f, now, cfg, repo):
     """The one event to send for this PR, or None."""
+    flags = dependabot_flags(f, now, cfg)
     for kind, age in classify(f, now, cfg):
         got = _gate(kind, f.get("ledger"), now, cfg)
         if got is None:
             continue
         slot, attempt = got
         if slot.startswith("owner_unresponsive."):
-            return slot, build_event(f, "owner_unresponsive", slot, 0, age, cfg, repo)
-        return slot, build_event(f, kind, slot, attempt, age, cfg, repo)
+            return slot, build_event(f, "owner_unresponsive", slot, 0, age, cfg, repo, flags)
+        return slot, build_event(f, kind, slot, attempt, age, cfg, repo, flags)
     return None
 
 

@@ -181,8 +181,9 @@ def cmd_sweep_plan(args, env, http, clock):
     now = _now(env, clock)
     own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
     gh = GitHub(env, http)
-    numbers, dropped = open_prs(gh.get, repo)
+    numbers, dropped = open_prs(gh.get, repo, now=now)
     items, rows, errors = [], [], 0
+    bots = {"open": 0, "behind": 0, "unresponsive": 0, "stale_30d": 0}
     for pr in numbers:
         try:
             facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post)
@@ -195,6 +196,12 @@ def cmd_sweep_plan(args, env, http, clock):
             rows.append((pr, "-", "read_failed", type(exc).__name__))
             continue
         facts["tier"] = sweep.tier_of(facts, cfg.default_tier)
+        flags = sweep.dependabot_flags(facts, now, cfg)
+        if flags is not None:
+            bots["open"] += 1
+            bots["behind"] += flags["behind"] is True
+            bots["unresponsive"] += flags["rebase_unanswered"]
+            bots["stale_30d"] += flags["stale_30d"]
         head = (facts.get("head_sha") or "")[:12]
         rec = decide(facts, cfg.owner, cfg.cc)
         if rec["decision"] in model.NOTIFY_DECISIONS:
@@ -219,15 +226,18 @@ def cmd_sweep_plan(args, env, http, clock):
         "deferred": len(items) - len(capped),
         "dropped_prs": dropped,
         "read_errors": errors,
+        "dependabot": bots,
     }
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(out, fh, sort_keys=True)
     _append(env.get("GITHUB_OUTPUT"), "count=%d\n" % len(capped))
+    counts = "dependabot: open=%(open)d behind=%(behind)d unresponsive=%(unresponsive)d stale_30d=%(stale_30d)d" % bots
     lines = ["| PR | head | sweep | why |", "|---|---|---|---|"]
     lines += ["| #%s | `%s` | `%s` | `%s` |" % row for row in rows]
-    _append(env.get("GITHUB_STEP_SUMMARY"), "\n".join(lines) + "\n")
+    _append(env.get("GITHUB_STEP_SUMMARY"), "\n".join(lines) + "\n\n" + counts + "\n")
     for row in rows:
         print("review-loop-sweep: pr=%s head=%s plan=%s why=%s" % row)
+    print(counts)
     print(
         "review-loop-sweep: planned=%d deferred=%d dropped_prs=%d read_errors=%d"
         % (len(capped), out["deferred"], dropped, errors)
