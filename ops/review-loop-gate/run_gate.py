@@ -10,9 +10,9 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from review_loop_gate import dependabot_merge, model
-from review_loop_gate.decide import decide, triage_event
+from review_loop_gate.decide import decide, decide_pr_event, triage_event
 from review_loop_gate.deliver import DeliveryError, deliver
-from review_loop_gate.github_facts import ApiError, gather_facts
+from review_loop_gate.github_facts import ApiError, gather_facts, pr_facts
 from review_loop_gate.payload import build_payload
 from review_loop_gate.signature import unwrap, verify
 from review_loop_gate import sweep, sweep_facts
@@ -110,6 +110,12 @@ def cmd_decide(args, env, http):
     if verdict == "skip":
         rec = value
         rec["repo"] = repo
+    elif verdict == "pr_event":
+        pr, decision, pr_event = value
+        facts = pr_facts(GitHub(env, http).get("/repos/%s/pulls/%d" % (repo, pr)))
+        facts.update(repo=repo, pr=pr, webhook_configured=env.get("HAS_WEBHOOK") == "true")
+        owner = (env.get("REVIEW_LOOP_OWNER") or "").strip()
+        rec = decide_pr_event(facts, decision, pr_event, owner, _cc(env.get("REVIEW_LOOP_CC")))
     else:
         has_webhook = env.get("HAS_WEBHOOK") == "true"
         facts = gather_facts(GitHub(env, http).get, repo, value, has_webhook, own_workflows=own)
