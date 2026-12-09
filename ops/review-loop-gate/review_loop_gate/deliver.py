@@ -98,7 +98,9 @@ def deliver(
     except Exception as exc:
         raise DeliveryError("pr_read_failed", _safe_note(exc)) from None
     live_head = live["head_sha"].lower() if isinstance(live["head_sha"], str) else None
-    if live["pr_state"] != "open" or live_head != sha:
+    # A merge notification is about a merged PR; everything else needs the PR still open.
+    expected = "merged" if rec["decision"] == model.NOTIFY_MERGED else "open"
+    if live["pr_state"] != expected or live_head != sha:
         return {"outcome": "stale", "event_id": eid}
 
     try:

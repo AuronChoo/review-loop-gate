@@ -1,8 +1,11 @@
 from . import model
+from .github_facts import pr_facts
 from .marker import CODEX_LOGIN, FINDING_FLAGS, FULL_SHA_RE, MARKER, parse_review_state, sha_eq
+from .payload import event_key
 
-PR_EVENT_ACTIONS = frozenset({"opened", "synchronize", "reopened", "ready_for_review", "closed"})
+PR_EVENT_ACTIONS = frozenset({"opened", "synchronize", "reopened", "ready_for_review", "closed", "auto_merge_disabled"})
 COMMENT_ACTIONS = frozenset({"created", "edited"})
+MAX_EVENT_REASON = 200
 
 
 def _repo_of(payload):
@@ -13,6 +16,50 @@ def _repo_of(payload):
 
 def _pr_number(value):
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _str(value):
+    return value if isinstance(value, str) and value else None
+
+
+def _event_head(raw_pr):
+    head = (raw_pr.get("head") or {}).get("sha")
+    head = head.lower() if isinstance(head, str) else None
+    return head if head and FULL_SHA_RE.match(head) else None
+
+
+def _pr_event(action, payload, raw_pr):
+    """(decision, pr_event) for a merge or an auto-merge disable, else None.
+
+    pr_event carries what the receiver needs and the event_id digest key: the merge commit for a
+    merge, the event's pull_request.updated_at for a disable (a re-run of one event keeps it, a
+    second disable on the same head does not). Its head_sha is the event's own head, so a re-run
+    after the PR moved keeps the record's head and event_id.
+    """
+    sender = _str((payload.get("sender") or {}).get("login"))
+    head = _event_head(raw_pr)
+    if action == "closed" and raw_pr.get("merged") is True:
+        merge = _str(raw_pr.get("merge_commit_sha"))
+        merged_by = _str((raw_pr.get("merged_by") or {}).get("login"))
+        return model.NOTIFY_MERGED, {
+            "action": "merged",
+            "actor": merged_by or sender,
+            "at": _str(raw_pr.get("merged_at")),
+            "merge_commit_sha": merge.lower() if merge and FULL_SHA_RE.match(merge.lower()) else None,
+            "reason": None,
+            "head_sha": head,
+        }
+    if action == "auto_merge_disabled":
+        reason = _str(payload.get("reason"))
+        return model.NOTIFY_AUTO_MERGE_DISABLED, {
+            "action": "auto_merge_disabled",
+            "actor": sender,
+            "at": _str(raw_pr.get("updated_at")),
+            "merge_commit_sha": None,
+            "reason": reason[:MAX_EVENT_REASON] if reason else None,
+            "head_sha": head,
+        }
+    return None
 
 
 def triage_event(event_name, payload, codex_login=CODEX_LOGIN, own_workflow_names=()):
@@ -36,10 +83,16 @@ def triage_event(event_name, payload, codex_login=CODEX_LOGIN, own_workflow_name
     if event_name == "pull_request":
         if action not in PR_EVENT_ACTIONS:
             return "skip", model.skip("unsupported_event", repo=repo)
-        pr = _pr_number((payload.get("pull_request") or {}).get("number"))
+        raw_pr = payload.get("pull_request") or {}
+        pr = _pr_number(raw_pr.get("number"))
         if pr is None:
             return "skip", model.skip("not_pull_request", repo=repo)
-        return "target", pr
+        event = _pr_event(action, payload, raw_pr)
+        if event is None:
+            return "target", pr
+        if pr_facts(raw_pr)["from_fork"]:
+            return "skip", model.skip("pr_from_fork", repo=repo, pr=pr)
+        return "pr_event", (pr,) + event
     if event_name == "workflow_run":
         run = payload.get("workflow_run") or {}
         if action != "completed" or not isinstance(run, dict):
@@ -121,6 +174,42 @@ def decide(facts, owner, cc=(), codex_login=CODEX_LOGIN):
         out = model.record(model.NOTIFY_OWNER, "codex_completed_no_ci", **base)
     else:
         return model.skip("ci_pending" if ci == model.CI_PENDING else "ci_unknown", **base)
+
+    if facts.get("webhook_configured") is not True:
+        return model.skip("webhook_unconfigured", would_decide=out["decision"], **base)
+    return out
+
+
+def decide_pr_event(facts, decision, pr_event, owner, cc=()):
+    """A merge or an auto-merge disable, from the event plus the live PR read (pr_facts).
+
+    Needs no Codex marker and no CI: `ci` is model.CI_NOT_APPLICABLE. A merge is notified only while
+    the live PR is merged, a disable only while it is open. The head is the event's head, not the
+    live one: deliver() finds a moved live head stale, and a re-run keeps the same event_id.
+    """
+    repo, pr = facts.get("repo"), facts.get("pr")
+    raw_head = facts.get("head_sha")
+    live_head = raw_head.lower() if isinstance(raw_head, str) else None
+    if live_head is None or not FULL_SHA_RE.match(live_head):
+        return model.skip("head_sha_not_full", repo=repo, pr=pr, head_sha=live_head)
+    head = (pr_event or {}).get("head_sha")
+    base = {"repo": repo, "pr": pr, "head_sha": head}
+
+    if decision == model.NOTIFY_MERGED and facts.get("pr_state") != "merged":
+        return model.skip("pr_not_merged", **base)
+    if decision == model.NOTIFY_AUTO_MERGE_DISABLED and facts.get("pr_state") != "open":
+        return model.skip("pr_closed", **base)
+    if facts.get("from_fork") is not False:
+        return model.skip("pr_from_fork", **base)
+    if head is None or not event_key(decision, pr_event):
+        return model.skip("pr_event_incomplete", **base)
+
+    owner, cc = _owner(owner, cc)
+    if owner is None:
+        return model.skip("owner_unknown", **base)
+    base.update(owner=owner, cc=cc, ci=model.CI_NOT_APPLICABLE)
+    reason = "pr_merged" if decision == model.NOTIFY_MERGED else "pr_auto_merge_disabled"
+    out = model.record(decision, reason, pr_event=dict(pr_event), **base)
 
     if facts.get("webhook_configured") is not True:
         return model.skip("webhook_unconfigured", would_decide=out["decision"], **base)

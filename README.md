@@ -81,6 +81,23 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 - 接收端校验：`REVIEW_LOOP_SIGNING_KEY=<key> python3 run_gate.py verify --envelope --body <原始正文文件>`，只打印原因码，`ok` 才 exit 0。原因码闭集：`ok`、`missing_key`、`bad_body`、`missing_timestamp`、`missing_signature`、`bad_timestamp`、`expired`、`bad_signature`、`bad_envelope`。非 UTF-8、坏 JSON、重复键、多余键、schema 不对、payload 不是字符串都是 `bad_envelope`；时间戳与当前时间相差超过 300 秒（`abs(now - timestamp) > 300`）是 `expired`；签名用常数时间比较。通过后再按 `event_id` 去重。
 - gate 代码的 `deliver` 对每个 POST 签名；设置了 webhook 却没有签名密钥（`unsigned_refused`）、没有 webhook key（`unauthenticated_refused`）或两把 key 相同（`keys_not_distinct`）时，在任何网络调用之前拒绝发送（job 失败）。所有请求都不跟随 HTTP 重定向：3xx 按失败处理，`Authorization` 不会被带到别的主机。接收端应直接调用 gate 代码的校验（`run_gate.py verify --envelope` 或 `signature.unwrap()`），不要自行实现。
 
+## 合并与关闭自动合并的通知
+
+除上面两类（`kind` 为 `codex_done`／`notice`），gate 还在下面两种 `pull_request` 事件上各发一次通知。payload 仍是 `review-loop-webhook.v1`，只多了两个 `kind` 值和一个字段，只校验 schema 的接收端照常接受。
+
+| 事件 | decision | `kind` | reason | 去重 key（进 `event_id` 摘要） |
+|---|---|---|---|---|
+| `closed` 且 `pull_request.merged == true` | `notify_merged` | `merged` | `pr_merged` | 合并 commit（`merge_commit_sha`） |
+| `auto_merge_disabled` | `notify_auto_merge_disabled` | `auto_merge_disabled` | `pr_auto_merge_disabled` | 事件里的 `pull_request.updated_at` |
+
+- 不看 Codex 标记，也不看 CI：只用事件本身加一次 PR 读取（是否已合并／仍 open）。head 取事件里的 `pull_request.head.sha`（完整 40 位，转小写），不取读到的当前 head。payload 的 `ci` 固定为 `"n/a"`（不是 CI 状态），`findings` 为 `{}`。
+- 新字段 `pr_event`（只出现在这两类）：`action`（`merged`／`auto_merge_disabled`）、`actor`（合并者 `merged_by.login`，没有时用事件的 `sender.login`；关闭自动合并时是 `sender.login`）、`at`（`merged_at`／`updated_at`）、`merge_commit_sha`（仅合并）、`reason`（仅关闭自动合并，GitHub 给的原因文本，最多 200 字符）。`summary` 写明合并 commit 与操作者。不含任何 secret。
+- `event_id` 仍是 `rl1:<decision>:<pr>:<head12>:<digest20>`。`event_id` 由事件的 head 算出，所以同一事件的 workflow 重跑得到同一个 id（PR 之后推了新 head 也一样）；同一 head 上先后两次关闭自动合并是两个事件。
+- 跳过：`closed` 但未合并仍是 `pr_closed`；fork PR 是 `pr_from_fork`；合并事件读到的 PR 不是已合并状态是 `pr_not_merged`，关闭自动合并时 PR 已不是 open 是 `pr_closed`；事件缺合并 commit、`updated_at` 或完整的 head SHA 是 `pr_event_incomplete`。`owner`／`cc`、`owner_unknown`、`webhook_unconfigured` 与其他通知相同。
+- 投递：去重记录同样是 commit status，写在事件的 head 上，context 为 `review-loop/notify_merged`／`review-loop/notify_auto_merge_disabled`。投递前再读一次 PR：合并通知要求 PR 已合并且 head 未变；关闭自动合并要求 PR 仍 open 且 head 未变；否则 `stale`，不发。所以 head 变了之后重跑原 workflow 不会再发一次。
+- 调用方的 `pull_request` 触发类型要包含 `closed` 与 `auto_merge_disabled`（见 `examples/caller.yml`）。
+- 限制：用 workflow 自己的 `GITHUB_TOKEN` 完成的合并**不会触发**新的 workflow 运行（GitHub 的防递归规则），所以 repo 自己的自动化（例如定时的自动合并 job）做的合并不会产生 `merged` 通知。
+
 ## 定时兜底 sweep
 
 事件驱动的 gate 只在 PR 事件发生时判断。下面这些情况没有任何事件会再来，PR 就会停住，所以另有一个定时 sweep：调用方用 `schedule`（建议每 1–2 小时）与 `workflow_dispatch` 调用 `review-loop-sweep.yml`。它列出所有 open PR，每个 PR 每次运行最多发一个带签名的事件（与 gate 同一信封、同一签名、同三个具名 secret）。
