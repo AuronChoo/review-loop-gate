@@ -304,9 +304,10 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None):
     comments = facts.get("comments") or []
     facts["rebase_requests"] = rebase_requests(comments)
     facts["dependabot_comment_at"] = dependabot_comment_at(comments)
-    if is_dependabot(facts.get("author")):
+    dependabot = is_dependabot(facts.get("author"))
+    if dependabot:
         facts["behind_by"] = behind_by(api_get, repo, facts.get("base_ref"), head)
-    if facts["draft"]:
+    if facts["draft"] and not dependabot:
         return facts
     commits = paged(api_get, "/repos/%s/pulls/%d/commits" % (repo, pr))
     full = [c.get("sha").lower() for c in commits if isinstance(c, dict) and isinstance(c.get("sha"), str)]
@@ -314,6 +315,9 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None):
     facts["commits_meta"] = commits_meta(commits)
     runs = paged(api_get, "/repos/%s/commits/%s/check-runs" % (repo, head), key="check_runs")
     facts["head_pushed_at"] = pushed_at(head_commit, runs)
+    if facts["draft"]:
+        # Draft Dependabot PR: only the head timing is needed, so a newer push answers a rebase request.
+        return facts
     marker, marker_at = _codex_marker(comments)
     facts["marker"], facts["marker_updated_at"] = marker, marker_at
     reviews = paged(api_get, "/repos/%s/pulls/%d/reviews" % (repo, pr))

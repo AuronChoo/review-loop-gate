@@ -111,7 +111,7 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 - 审完但结论未知：Codex 审完了当前 head（PR review 或回执），但 head 上没有可用的状态标记（看不出发现是否已解决）时，sweep 不发任何收尾类事件（`ready_unmerged`、`approval_needed`、`round_cap_reached`），也不发 CI 类提醒；只有独立读到的未解决 P1 仍按 P1 规则处理。
 - Dependabot 标记：只看作者通过 `dependabot[bot]`／`Bot` 精确校验的 open PR，三种情况互相独立（一个 PR 可同时有多种）：
   - `behind`：`GET /repos/{repo}/compare/{base_ref}...{head_sha}` 的 `behind_by` > 0。只对 Dependabot PR 读取；读不到按「未知」处理，不算落后。
-  - `rebase_unanswered`：非 bot 用户的 PR 留言里有 `@dependabot rebase` 或 `@dependabot recreate`（不分大小写，作为命令），超过 `dependabot_response_hours` 后，head 推送时间仍不晚于该留言，且 Dependabot 之后没有留言。
+  - `rebase_unanswered`：非 bot 用户的 PR 留言里有 `@dependabot rebase` 或 `@dependabot recreate`（不分大小写，作为命令），超过 `dependabot_response_hours` 后，head 推送时间仍不晚于该留言，且 Dependabot 之后没有留言。draft 的 Dependabot PR 同样读取 head 推送时间，所以之后的新 commit（即使 Dependabot 没有留言）也算已回应；其他 draft PR 照旧不读 commit 列表。
   - `stale_30d`：PR 创建超过 `dependabot_stale_days` 天。
   三类事件排在所有原有候选之后：同一 PR 有更高优先级的事件时仍由它占用本次唯一的名额；提醒、间隔和 `owner_unresponsive` 规则与其他提醒相同。Dependabot PR 不需要人工批准，这三类事件都只发给 owner。事件里新增字段 `dependabot`：Dependabot PR 为 `{"behind": true|false|null, "rebase_unanswered": bool, "stale_30d": bool}`，其他 PR 为 `null`。
 - Dependabot 计数：每次 sweep-plan 按本次读取到的全部 open PR（不只是有事件的 PR）计数，固定在 stdout 与 step summary 各输出一行 `dependabot: open=N behind=B unresponsive=U stale_30d=S`（为 0 也输出；`behind` 只计确认落后的），plan JSON 里有同样计数的 `dependabot` 对象。

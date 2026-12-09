@@ -320,6 +320,32 @@ class DependabotCounts(unittest.TestCase):
         compares = sorted(u.rsplit("...", 1)[1] for u in self.urls if "/compare/" in u)
         self.assertEqual(compares, ["d" * 40, "e" * 40, "f" * 40])
 
+    def test_draft_answered_by_newer_head_commit(self):
+        human = {"login": "someone", "type": "User"}
+        asked = [{"user": human, "body": "@dependabot rebase", "created_at": iso(NOW - 10 * H)}]
+        # draft, asked 10h ago, Dependabot pushed 2h ago without commenting: answered
+        add_pr(self.gh, 20, "a" * 40, BOT, NOW - 3 * DAY, comments=asked, compare=0, committed=NOW - 2 * H)
+        # draft, asked 10h ago, head older than the request: still unanswered
+        add_pr(self.gh, 21, "b" * 40, BOT, NOW - 3 * DAY, comments=asked, compare=0, committed=NOW - 20 * H)
+        # draft by a person: its commits and check runs are still not read
+        add_pr(self.gh, 22, "c" * 40, human, NOW - 3 * DAY, comments=asked, committed=NOW - 20 * H)
+        for num in (20, 21, 22):
+            self.gh.routes["/repos/%s/pulls/%d" % (REPO, num)]["draft"] = True
+        rc, plan, stdout, summary = self.run_plan()
+        self.assertEqual(rc, 0)
+        self.assertEqual(plan["dependabot"], {"open": 2, "behind": 0, "unresponsive": 1, "stale_30d": 0})
+        unresponsive = [
+            i["payload"]["pr"]
+            for i in plan["items"]
+            if i["mode"] == "sweep" and i["payload"].get("type") == "dependabot_unresponsive"
+        ]
+        self.assertEqual(unresponsive, [21])
+        self.assertTrue(any("/pulls/20/commits" in u for u in self.urls))
+        # the person's draft still stops before the commit list (and the second check-run read)
+        self.assertFalse(any("/pulls/22/commits" in u for u in self.urls))
+        runs = "/commits/%s/check-runs"
+        self.assertEqual(sum(runs % ("c" * 40) in u for u in self.urls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
