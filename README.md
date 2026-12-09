@@ -1,12 +1,12 @@
 # review-loop-gate（公开模板）
 
-> 本目录是公开模板 repo 内容的源稿。改动经审阅后再同步到公开 repo；任何内容都不得含密钥、接收端地址或内部名称。
+> 本 repo 是 gate 代码、workflow 与测试的唯一正典，没有别处的源稿。改动经 PR 合入 `main`；任何内容都不得含密钥、接收端地址或内部名称。
 
 ## 做什么
 
 一个只有 `workflow_call` 的可复用 workflow。调用方在 PR 事件（`pull_request`、`issue_comment`、`workflow_run`）上调用它；它按完整 SHA 取回 gate 代码，判断「当前 head 的自动审阅已完成且 CI 已出结果」时，向接收端发一次带签名的 POST，并在 PR head 上写一个 commit status 记录 `event_id`，同一事件不重发。
 
-模板本身不含判断逻辑、密钥、接收端地址或任何组织内部名称：这些全部由调用方通过 inputs 与具名 secret 传入。
+模板不含密钥、接收端地址或任何组织内部名称：这些全部由调用方通过 inputs 与具名 secret 传入。判断逻辑在 `ops/review-loop-gate/`，只用 Python 标准库。
 
 ## 文件
 
@@ -19,7 +19,20 @@
 | `.github/workflows/review-loop-dependabot-merge.yml` | Dependabot PR 自动合并（仅 `workflow_call`，见下文） |
 | `examples/dependabot-merge-caller.yml` | 自动合并调用方示例 |
 | `SECURITY.md` | 威胁模型、必要条件、剩余风险 |
-| `DESENSE-SCAN.txt` | 本目录的去敏扫描记录（不含内部名称；完整私有记录在上一层） |
+| `ops/review-loop-gate/` | gate 运行代码（`run_gate.py` 与 `review_loop_gate/`，只用 Python 标准库） |
+| `tests/` | 运行代码的单元测试，加 workflow 与示例的文本契约测试 |
+| `.github/workflows/tests.yml` | 在 PR 与 `main` 上跑 `tests/`（只读，不用 secret） |
+| `DESENSE-SCAN.txt` | 去敏扫描记录（不含内部名称） |
+
+## 测试
+
+在 repo 根目录执行：
+
+```sh
+python3 -I -S -B -m unittest discover -s tests -p 'test_*.py'
+```
+
+`tests/test_publishable.py` 拦截主机名、IP 地址、home 路径与电邮地址。内部名称清单不能公开，所以不在本 repo；维护者在提 PR 前用私有清单另扫一次。
 
 ## 用法
 
