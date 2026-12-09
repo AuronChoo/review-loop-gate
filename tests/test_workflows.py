@@ -1,0 +1,143 @@
+"""Text contracts of the 3 reusable workflows, the caller examples and the test workflow."""
+
+import pathlib
+import re
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+WF = ROOT / ".github" / "workflows"
+SECRETS = ("REVIEW_LOOP_WEBHOOK", "REVIEW_LOOP_WEBHOOK_KEY", "REVIEW_LOOP_SIGNING_KEY")
+SECRET_LINE = re.compile(r"^\s+([A-Z_]+): \$\{\{ secrets\.([A-Z_]+) \}\}$", re.M)
+REUSABLE = ("review-loop-gate.yml", "review-loop-sweep.yml", "review-loop-dependabot-merge.yml")
+# Example caller -> the secrets that it must pass, in order. The Dependabot merge takes none.
+EXAMPLES = {"caller.yml": SECRETS, "sweep-caller.yml": SECRETS, "dependabot-merge-caller.yml": ()}
+# Every way to read a secret in an expression: secrets.NAME, secrets['NAME'], secrets[...], secrets.*
+SECRET_READ = re.compile(r"\bsecrets(?:\.([A-Za-z_*][A-Za-z0-9_]*)|\s*\[)")
+TEST_COMMAND = "python3 -I -S -B -m unittest discover -s tests -p 'test_*.py'"
+
+
+def read(path):
+    return path.read_text(encoding="utf-8")
+
+
+class ReusableWorkflowTests(unittest.TestCase):
+    def test_the_workflow_set_is_the_expected_one(self):
+        self.assertEqual(sorted(p.name for p in WF.glob("*.yml")), sorted(REUSABLE + ("tests.yml",)))
+
+    def test_each_is_call_only_and_never_runs_pull_request_code(self):
+        for name in REUSABLE:
+            text = read(WF / name)
+            on = text[text.index("\non:\n"):text.index("\n    inputs:")]
+            self.assertEqual(on, "\non:\n  workflow_call:", name)
+            for banned in ("pull_request_target", "actions/checkout", "head.sha", "head.ref", "secrets: inherit", "@main"):
+                self.assertNotIn(banned, text, "%s: %s" % (name, banned))
+            self.assertIn("\npermissions: {}\n", text, name)
+
+    def test_gate_source_is_a_required_input_with_no_default(self):
+        for name in REUSABLE:
+            text = read(WF / name)
+            for key in ("gate_repository", "gate_ref"):
+                block = "\n".join(text[text.index("      %s:" % key):].split("\n      ", 4)[:4])
+                self.assertIn("required: true", block, "%s: %s" % (name, key))
+                self.assertNotIn("default:", block, "%s: %s" % (name, key))
+            self.assertIn('https://github.com/${GATE_REPOSITORY}.git', text, name)
+
+    def test_gate_writes_only_statuses(self):
+        gate = read(WF / "review-loop-gate.yml")
+        self.assertEqual(re.findall(r"^\s+([a-z-]+): write\s*$", gate, re.M), ["statuses"])
+        self.assertIn("    permissions:\n      actions: read\n      contents: read\n      pull-requests: read\n"
+                      "      issues: read\n      checks: read\n      statuses: write\n", gate)
+
+    def test_gate_owner_and_cc_reach_only_decide(self):
+        gate = read(WF / "review-loop-gate.yml")
+        decide_at, deliver_at = gate.index("- name: Decide"), gate.index("- name: Deliver")
+        self.assertIn("REVIEW_LOOP_OWNER: ${{ inputs.owner }}", gate[decide_at:deliver_at])
+        self.assertIn("REVIEW_LOOP_CC: ${{ inputs.cc }}", gate[decide_at:deliver_at])
+        self.assertNotIn("inputs.owner", gate[deliver_at:])
+
+    def test_gate_has_exactly_three_named_secrets_and_only_deliver_reads_their_values(self):
+        gate = read(WF / "review-loop-gate.yml")
+        declared = gate[gate.index("    secrets:"):gate.index("\npermissions:")]
+        self.assertEqual(re.findall(r"^      ([A-Z_]+):$", declared, re.M), list(SECRETS))
+        decide_at, deliver_at = gate.index("- name: Decide"), gate.index("- name: Deliver")
+        self.assertNotIn("secrets.", gate[:decide_at])
+        self.assertEqual([m.group(1) for m in SECRET_READ.finditer(gate[decide_at:deliver_at])], ["REVIEW_LOOP_WEBHOOK"])
+        self.assertEqual(re.findall(r"secrets\.[A-Z_]+ \}\}", gate[decide_at:deliver_at]), [])
+        self.assertEqual(re.findall(r"secrets\.(REVIEW_LOOP_[A-Z_]+) !=", gate[decide_at:deliver_at]), ["REVIEW_LOOP_WEBHOOK"])
+        deliver = gate[deliver_at:]
+        self.assertEqual(sorted(re.findall(r"secrets\.([A-Z_]+) \}\}", gate)), sorted(SECRETS))
+        for name in SECRETS:
+            self.assertIn("          %s: ${{ secrets.%s }}" % (name, name), deliver)
+        run_at = deliver.index("run_gate.py deliver")
+        self.assertLess(deliver.index('if [ "$HAS_SIGNING_KEY" != "true" ]'), run_at)
+        self.assertLess(deliver.index('if [ "$HAS_WEBHOOK_KEY" != "true" ]'), run_at)
+        self.assertNotRegex(gate, r"echo .*\$REVIEW_LOOP_(WEBHOOK|SIGNING_KEY)")
+        for line in declared.splitlines():
+            self.assertNotRegex(line, r"https?://")
+
+    def test_secrets_are_read_only_by_name_with_the_dot_form(self):
+        for bad in ("secrets['REVIEW_LOOP_SIGNING_KEY']", 'secrets["X"]', "secrets[format('{0}', 'X')]", "secrets.*",
+                    "toJSON(secrets)"):
+            hits = [m.group(1) for m in SECRET_READ.finditer(bad)]
+            self.assertTrue(hits == [None] or hits == ["*"] or "toJSON(secrets)" in bad, bad)
+        for name in REUSABLE:
+            text = read(WF / name)
+            self.assertNotIn("toJSON(secrets", text.replace(" ", ""), name)
+            self.assertNotRegex(text, r"\(\s*secrets\s*\)", name)
+            for match in SECRET_READ.finditer(text):
+                self.assertIn(match.group(1), SECRETS, "%s: %s" % (name, match.group(0)))
+
+    def test_sweep_declares_the_three_secrets_and_reads_them_in_one_step(self):
+        sweep = read(WF / "review-loop-sweep.yml")
+        declared = sweep[sweep.index("    secrets:"):sweep.index("\npermissions:")]
+        self.assertEqual(re.findall(r"^      ([A-Z_]+):$", declared, re.M), list(SECRETS))
+        reads = [m.start() for m in SECRET_READ.finditer(sweep)]
+        steps = [m.start() for m in re.finditer(r"(?m)^      - ", sweep)]
+        owners = {max(s for s in steps if s < at) for at in reads}
+        self.assertEqual(len(owners), 1)
+        self.assertEqual(len(reads), 6)
+
+    def test_dependabot_merge_takes_no_secret(self):
+        text = read(WF / "review-loop-dependabot-merge.yml")
+        self.assertEqual(SECRET_READ.findall(text), [])
+        self.assertNotRegex(text, r"(?m)^    secrets:")
+
+    def test_no_reusable_workflow_prints_a_secret_value(self):
+        for name in REUSABLE:
+            self.assertNotRegex(read(WF / name), r"echo .*\$REVIEW_LOOP_(WEBHOOK|WEBHOOK_KEY|SIGNING_KEY)\b", name)
+
+
+class ExampleCallerTests(unittest.TestCase):
+    def test_examples_pin_a_full_sha_placeholder_and_pass_named_secrets(self):
+        self.assertEqual(sorted(p.name for p in (ROOT / "examples").glob("*.yml")), sorted(EXAMPLES))
+        for name, wanted in EXAMPLES.items():
+            text = read(ROOT / "examples" / name)
+            self.assertEqual([left for left, _ in SECRET_LINE.findall(text)], list(wanted), name)
+            self.assertEqual([m.group(1) for m in SECRET_READ.finditer(text)], list(wanted), name)
+            for banned in ("secrets: inherit", "pull_request_target", "@main"):
+                self.assertNotIn(banned, text, "%s: %s" % (name, banned))
+            self.assertIn("permissions: {}", text, name)
+            self.assertRegex(text, r"(?m)^    uses: \S+/\.github/workflows/review-loop-[a-z-]+\.yml@<[A-Z]+_SHA_40_HEX>$", name)
+            self.assertRegex(text, r"(?m)^      gate_ref: <[A-Z]+_SHA_40_HEX>$", name)
+            for left, right in SECRET_LINE.findall(text):
+                self.assertEqual(left, right, name)
+                self.assertIn(left, SECRETS, name)
+
+
+class TestWorkflowTests(unittest.TestCase):
+    def test_tests_run_read_only_with_no_secret(self):
+        text = read(WF / "tests.yml")
+        self.assertIn("\non:\n  pull_request:\n    branches: [main]\n  push:\n    branches: [main]\n", text)
+        self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):\n    branches: \[main\]$", text), ["pull_request", "push"])
+        self.assertIn("\npermissions:\n  contents: read\n", text)
+        self.assertIn("persist-credentials: false", text)
+        self.assertRegex(text, r"uses: actions/checkout@[0-9a-f]{40} ")
+        self.assertEqual(re.findall(r"(?m)^\s+(?:- )?uses: (\S+)@", text), ["actions/checkout"])
+        self.assertIn("run: " + TEST_COMMAND, text)
+        self.assertIn("runs-on: ubuntu-24.04", text)
+        for banned in ("secrets.", "pull_request_target", "workflow_run", ": write", "self-hosted"):
+            self.assertNotIn(banned, text, banned)
+
+
+if __name__ == "__main__":
+    unittest.main()
