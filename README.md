@@ -90,11 +90,11 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 | `closed` 且 `pull_request.merged == true` | `notify_merged` | `merged` | `pr_merged` | 合并 commit（`merge_commit_sha`） |
 | `auto_merge_disabled` | `notify_auto_merge_disabled` | `auto_merge_disabled` | `pr_auto_merge_disabled` | 事件里的 `pull_request.updated_at` |
 
-- 不看 Codex 标记，也不看 CI：只用事件本身加一次 PR 读取（head、是否已合并）。payload 的 `ci` 固定为 `"n/a"`（不是 CI 状态），`findings` 为 `{}`。
+- 不看 Codex 标记，也不看 CI：只用事件本身加一次 PR 读取（是否已合并／仍 open）。head 取事件里的 `pull_request.head.sha`（完整 40 位，转小写），不取读到的当前 head。payload 的 `ci` 固定为 `"n/a"`（不是 CI 状态），`findings` 为 `{}`。
 - 新字段 `pr_event`（只出现在这两类）：`action`（`merged`／`auto_merge_disabled`）、`actor`（合并者 `merged_by.login`，没有时用事件的 `sender.login`；关闭自动合并时是 `sender.login`）、`at`（`merged_at`／`updated_at`）、`merge_commit_sha`（仅合并）、`reason`（仅关闭自动合并，GitHub 给的原因文本，最多 200 字符）。`summary` 写明合并 commit 与操作者。不含任何 secret。
-- `event_id` 仍是 `rl1:<decision>:<pr>:<head12>:<digest20>`。同一事件的 workflow 重跑得到同一个 id；同一 head 上先后两次关闭自动合并是两个事件。
-- 跳过：`closed` 但未合并仍是 `pr_closed`；fork PR 是 `pr_from_fork`；合并事件读到的 PR 不是已合并状态是 `pr_not_merged`，关闭自动合并时 PR 已不是 open 是 `pr_closed`；事件缺合并 commit 或 `updated_at` 是 `pr_event_incomplete`。`owner`／`cc`、`owner_unknown`、`webhook_unconfigured` 与其他通知相同。
-- 投递：去重记录同样是 head 上的 commit status，context 为 `review-loop/notify_merged`／`review-loop/notify_auto_merge_disabled`。投递前再读一次 PR：合并通知要求 PR 已合并且 head 未变；关闭自动合并要求 PR 仍 open 且 head 未变；否则 `stale`，不发。
+- `event_id` 仍是 `rl1:<decision>:<pr>:<head12>:<digest20>`。`event_id` 由事件的 head 算出，所以同一事件的 workflow 重跑得到同一个 id（PR 之后推了新 head 也一样）；同一 head 上先后两次关闭自动合并是两个事件。
+- 跳过：`closed` 但未合并仍是 `pr_closed`；fork PR 是 `pr_from_fork`；合并事件读到的 PR 不是已合并状态是 `pr_not_merged`，关闭自动合并时 PR 已不是 open 是 `pr_closed`；事件缺合并 commit、`updated_at` 或完整的 head SHA 是 `pr_event_incomplete`。`owner`／`cc`、`owner_unknown`、`webhook_unconfigured` 与其他通知相同。
+- 投递：去重记录同样是 commit status，写在事件的 head 上，context 为 `review-loop/notify_merged`／`review-loop/notify_auto_merge_disabled`。投递前再读一次 PR：合并通知要求 PR 已合并且 head 未变；关闭自动合并要求 PR 仍 open 且 head 未变；否则 `stale`，不发。所以 head 变了之后重跑原 workflow 不会再发一次。
 - 调用方的 `pull_request` 触发类型要包含 `closed` 与 `auto_merge_disabled`（见 `examples/caller.yml`）。
 - 限制：用 workflow 自己的 `GITHUB_TOKEN` 完成的合并**不会触发**新的 workflow 运行（GitHub 的防递归规则），所以 repo 自己的自动化（例如定时的自动合并 job）做的合并不会产生 `merged` 通知。
 

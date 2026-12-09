@@ -272,6 +272,48 @@ class Deliver(unittest.TestCase):
             self.assertEqual((api.posts, api.statuses), ([], []))
 
 
+class EventHead(unittest.TestCase):
+    """The event's own pull_request.head.sha pins head_sha and event_id, not the live PR read."""
+
+    def test_rerun_after_the_head_moved_posts_nothing(self):
+        api = FakeApi(raw_pr(state="open", head=HEAD))
+        rec = rec_for(disabled_event(head=HEAD), "open", head=HEAD)
+        first = deliver(rec, build_payload(rec), HOOK, api.get, api.post, api.http_post, SIGNING, WEBKEY)
+        self.assertEqual(first["outcome"], "posted")
+        api.live = raw_pr(state="open", head=MOVED)
+        rerun = rec_for(disabled_event(head=HEAD), "open", head=MOVED)
+        second = deliver(rerun, build_payload(rerun), HOOK, api.get, api.post, api.http_post, SIGNING, WEBKEY)
+        self.assertIn(second["outcome"], ("stale", "duplicate"))
+        self.assertEqual(second["event_id"], first["event_id"])
+        self.assertEqual(len(api.posts), 1)
+        self.assertEqual([s["sha"] for s in api.statuses], [HEAD])
+
+    def test_event_id_uses_the_event_head(self):
+        for event, state in ((merged_event(head=HEAD), "merged"), (disabled_event(head=HEAD), "open")):
+            pinned = rec_for(event, state, head=HEAD)
+            moved = rec_for(event, state, head=MOVED)
+            self.assertEqual(moved["head_sha"], HEAD)
+            self.assertEqual(build_payload(moved)["event_id"], build_payload(pinned)["event_id"])
+            self.assertIn(":aaaaaaaaaaaa:", build_payload(moved)["event_id"])
+
+    def test_event_head_is_lower_cased(self):
+        rec = rec_for(disabled_event(head="A" * 40), "open")
+        self.assertEqual(rec["head_sha"], HEAD)
+
+    def test_missing_or_short_event_head_is_incomplete(self):
+        for head in (None, "", "abc1234", "g" * 40, 7):
+            for make, state in ((merged_event, "merged"), (disabled_event, "open")):
+                rec = rec_for(make(head=head), state)
+                self.assertEqual((rec["decision"], rec["reason"]), (model.SKIP, "pr_event_incomplete"), head)
+        event = disabled_event()
+        del event["pull_request"]["head"]["sha"]
+        self.assertEqual(rec_for(event, "open")["reason"], "pr_event_incomplete")
+
+    def test_payload_shape_is_unchanged(self):
+        payload = build_payload(rec_for(disabled_event(), "open"))
+        self.assertEqual(sorted(payload["pr_event"]), ["action", "actor", "at", "merge_commit_sha", "reason"])
+
+
 class FakeGitHub(object):
     def __init__(self, live):
         self.live = live

@@ -22,14 +22,22 @@ def _str(value):
     return value if isinstance(value, str) and value else None
 
 
+def _event_head(raw_pr):
+    head = (raw_pr.get("head") or {}).get("sha")
+    head = head.lower() if isinstance(head, str) else None
+    return head if head and FULL_SHA_RE.match(head) else None
+
+
 def _pr_event(action, payload, raw_pr):
     """(decision, pr_event) for a merge or an auto-merge disable, else None.
 
     pr_event carries what the receiver needs and the event_id digest key: the merge commit for a
     merge, the event's pull_request.updated_at for a disable (a re-run of one event keeps it, a
-    second disable on the same head does not).
+    second disable on the same head does not). Its head_sha is the event's own head, so a re-run
+    after the PR moved keeps the record's head and event_id.
     """
     sender = _str((payload.get("sender") or {}).get("login"))
+    head = _event_head(raw_pr)
     if action == "closed" and raw_pr.get("merged") is True:
         merge = _str(raw_pr.get("merge_commit_sha"))
         merged_by = _str((raw_pr.get("merged_by") or {}).get("login"))
@@ -39,6 +47,7 @@ def _pr_event(action, payload, raw_pr):
             "at": _str(raw_pr.get("merged_at")),
             "merge_commit_sha": merge.lower() if merge and FULL_SHA_RE.match(merge.lower()) else None,
             "reason": None,
+            "head_sha": head,
         }
     if action == "auto_merge_disabled":
         reason = _str(payload.get("reason"))
@@ -48,6 +57,7 @@ def _pr_event(action, payload, raw_pr):
             "at": _str(raw_pr.get("updated_at")),
             "merge_commit_sha": None,
             "reason": reason[:MAX_EVENT_REASON] if reason else None,
+            "head_sha": head,
         }
     return None
 
@@ -174,22 +184,24 @@ def decide_pr_event(facts, decision, pr_event, owner, cc=()):
     """A merge or an auto-merge disable, from the event plus the live PR read (pr_facts).
 
     Needs no Codex marker and no CI: `ci` is model.CI_NOT_APPLICABLE. A merge is notified only while
-    the live PR is merged, a disable only while it is open; the head is the live head.
+    the live PR is merged, a disable only while it is open. The head is the event's head, not the
+    live one: deliver() finds a moved live head stale, and a re-run keeps the same event_id.
     """
     repo, pr = facts.get("repo"), facts.get("pr")
     raw_head = facts.get("head_sha")
-    head = raw_head.lower() if isinstance(raw_head, str) else None
+    live_head = raw_head.lower() if isinstance(raw_head, str) else None
+    if live_head is None or not FULL_SHA_RE.match(live_head):
+        return model.skip("head_sha_not_full", repo=repo, pr=pr, head_sha=live_head)
+    head = (pr_event or {}).get("head_sha")
     base = {"repo": repo, "pr": pr, "head_sha": head}
 
-    if head is None or not FULL_SHA_RE.match(head):
-        return model.skip("head_sha_not_full", **base)
     if decision == model.NOTIFY_MERGED and facts.get("pr_state") != "merged":
         return model.skip("pr_not_merged", **base)
     if decision == model.NOTIFY_AUTO_MERGE_DISABLED and facts.get("pr_state") != "open":
         return model.skip("pr_closed", **base)
     if facts.get("from_fork") is not False:
         return model.skip("pr_from_fork", **base)
-    if not event_key(decision, pr_event):
+    if head is None or not event_key(decision, pr_event):
         return model.skip("pr_event_incomplete", **base)
 
     owner, cc = _owner(owner, cc)
