@@ -338,6 +338,8 @@ class FakeGitHub(object):
         self.fail = {}
         self.routes = {}
         self.listing = []
+        self.thread_nodes = []
+        self.endless = set()
         self.add_pr(7, HEAD, dict(BOT))
 
     def add_pr(self, n, head, user, listed=True):
@@ -371,7 +373,7 @@ class FakeGitHub(object):
         if base in self.fail:
             return self.fail[base], b""
         if method == "POST" and path == "/graphql":
-            page = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}
+            page = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": self.thread_nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}
             return 200, json.dumps(page).encode("utf-8")
         if method == "PUT":
             m = re.match(r"\A/repos/%s/pulls/([0-9]+)/merge\Z" % re.escape(REPO), path)
@@ -380,6 +382,9 @@ class FakeGitHub(object):
             code = self.put_codes.get(int(m.group(1)), 200)
             return code, (json.dumps({"merged": True, "sha": "f" * 40}).encode("utf-8") if code == 200 else b"")
         assert method == "GET", (method, path)
+        if base in self.endless:
+            # a list that never ends: every page is full
+            return 200, json.dumps([{"user": {"login": "alice"}, "body": "x"}] * github_facts.PER_PAGE).encode("utf-8")
         if base == "/repos/%s/pulls?state=open" % REPO:
             data = self.listing
         elif base in self.routes:
@@ -571,6 +576,38 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="optional"), 1)
         self.assertEqual(self.gh.puts, [])
         self.assertEqual(self.lines(), ["review-loop-dependabot: pr=7 head=- result=read_failed"])
+
+    def test_codex_review_optional_unusable_comment_list_is_read_failed(self):
+        path = "/repos/%s/issues/7/comments" % REPO
+        # the API answers 200 with something that is not a list
+        for payload in ({"message": "x"}, "text", None, 7):
+            self.gh = FakeGitHub()
+            self.gh.routes[path] = payload
+            self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="optional"), 1, repr(payload))
+            self.assertEqual(self.gh.puts, [], repr(payload))
+            self.assertEqual(self.lines(), ["review-loop-dependabot: pr=7 head=- result=read_failed"])
+        # more comment pages than the reader accepts: the marker could be on a page that was not read
+        self.gh = FakeGitHub()
+        self.gh.endless.add(path)
+        self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="optional"), 1)
+        self.assertEqual(self.gh.puts, [])
+        self.assertEqual(self.lines(), ["review-loop-dependabot: pr=7 head=- result=read_failed"])
+        pages = [p for m, p in self.gh.calls if m == "GET" and p.startswith(path)]
+        self.assertEqual(len(pages), github_facts.MAX_PAGES)
+
+    def test_codex_review_optional_unresolved_p1_thread_blocks_with_no_marker(self):
+        thread = {"isResolved": False, "comments": {"nodes": [{"author": {"login": CODEX}, "body": "![P1 Badge](x) fix this"}]}}
+        self.no_codex_comment()
+        self.gh.thread_nodes = [thread]
+        self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="optional"), 0)
+        self.assertEqual(self.gh.puts, [])
+        self.assertEqual(self.lines(), ["review-loop-dependabot: pr=7 head=aaaaaaaaaaaa result=skip:unresolved_p1"])
+        # the same thread, resolved: the PR merges
+        self.gh = FakeGitHub()
+        self.no_codex_comment()
+        self.gh.thread_nodes = [dict(thread, isResolved=True)]
+        self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="optional"), 0)
+        self.assertEqual([p for p, _b, _h in self.gh.puts], [7])
 
     def test_no_token_or_headers_in_output(self):
         self.gh.add_pr(8, HEAD2, dict(BOT))
