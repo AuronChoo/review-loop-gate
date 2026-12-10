@@ -20,6 +20,10 @@ on:
         description: p1 (only an unresolved Codex P1 blocks) or any (also any unresolved Codex finding).
         type: string
         default: p1
+      codex_review:
+        description: required (exactly one completed Codex review marker for the current head) or optional (a PR with no Codex marker comment also passes; a marker that exists is still checked).
+        type: string
+        default: required
       merge_method:
         description: squash, merge or rebase.
         type: string
@@ -113,6 +117,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REVIEW_LOOP_BLOCK_ON: ${{ inputs.block_on }}
+          REVIEW_LOOP_CODEX_REVIEW: ${{ inputs.codex_review }}
           REVIEW_LOOP_MERGE_METHOD: ${{ inputs.merge_method }}
           REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
           REVIEW_LOOP_DRY_RUN: ${{ inputs.dry_run }}

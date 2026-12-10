@@ -176,6 +176,83 @@ class Evaluate(unittest.TestCase):
             with self.assertRaises(dm.ConfigError, msg=bad):
                 dm.evaluate(facts(), bad)
 
+    def test_codex_review_default_is_required(self):
+        self.assertEqual(dm.parse_codex_review(None), "required")
+        self.assertEqual(reason(facts(comments=[])), "no_codex_review")
+        self.assertEqual(dm.evaluate(facts(comments=[]), "p1", "required")["reason"], "no_codex_review")
+        self.assertEqual(dm.evaluate(facts(), "p1", "required")["decision"], "merge")
+        for bad in ("Optional", "OPTIONAL", "", "none", "optional ", 1, True, False):
+            with self.assertRaises(dm.ConfigError, msg=repr(bad)):
+                dm.evaluate(facts(comments=[]), "p1", bad)
+
+    def test_codex_review_optional_passes_a_pr_with_no_marker(self):
+        ready = {"decision": "merge", "reason": "dependabot_ready", "reasons": []}
+        no_marker = [
+            [],
+            [{"actor": "alice", "body": "looks fine"}],
+            [{"actor": CODEX, "body": "To use Codex here, create an environment for this repo."}],
+            # a marker from another account is not a Codex review; it does not count in either mode
+            [{"actor": "mallory", "body": marker_body(OLD, status="running")}],
+            [None, "text", {"actor": CODEX}],
+        ]
+        for comments in no_marker:
+            self.assertEqual(dm.evaluate(facts(comments=comments), "p1", "optional"), ready, comments)
+            self.assertEqual(dm.evaluate(facts(comments=comments), "any", "optional"), ready, comments)
+            self.assertEqual(dm.evaluate(facts(comments=comments), "p1", "required")["reason"], "no_codex_review")
+        # a reviewed PR is still ready
+        self.assertEqual(dm.evaluate(facts(), "p1", "optional"), ready)
+
+    def test_codex_review_optional_fails_closed_when_comments_were_not_read(self):
+        for comments in (None, "", "x", {}, 0, ()):
+            got = dm.evaluate(facts(comments=comments), "p1", "optional")
+            self.assertEqual((got["decision"], got["reason"]), ("skip", "no_codex_review"), repr(comments))
+        f = facts()
+        del f["comments"]
+        self.assertEqual(dm.evaluate(f, "p1", "optional")["reason"], "no_codex_review")
+        self.assertEqual(dm.evaluate(f, "any", "optional")["reasons"], ["no_codex_review", "unresolved_findings"])
+
+    def test_codex_review_optional_still_checks_a_marker_that_exists(self):
+        cases = [
+            (facts(comments=[codex_comment(), codex_comment()]), "ambiguous_marker"),
+            (facts(comments=[codex_comment("<!-- codex-review-state:v1 {not json} -->")]), "ambiguous_marker"),
+            (facts(comments=[codex_comment(marker_body(status="running"))]), "codex_review_in_progress"),
+            (facts(comments=[codex_comment(marker_body(status="failed"))]), "codex_review_in_progress"),
+            (facts(comments=[codex_comment(marker_body(OLD))]), "codex_review_stale_head"),
+            (facts(comments=[codex_comment(marker_body(OLD, status="running"))]), "codex_review_stale_head"),
+        ]
+        for f, want in cases:
+            for mode in ("required", "optional"):
+                got = dm.evaluate(f, "p1", mode)
+                self.assertEqual((got["decision"], got["reason"]), ("skip", want), (want, mode))
+        findings = facts(comments=[codex_comment(marker_body(unresolved=True))])
+        self.assertEqual(dm.evaluate(findings, "p1", "optional")["decision"], "merge")
+        self.assertEqual(dm.evaluate(findings, "any", "optional")["reason"], "unresolved_findings")
+
+    def test_codex_review_optional_relaxes_nothing_else(self):
+        cases = [
+            (facts(comments=[], author={"login": "alice", "type": "User"}), "not_dependabot"),
+            (facts(comments=[], pr_state="closed"), "pr_not_open"),
+            (facts(comments=[], from_fork=True), "pr_from_fork"),
+            (facts(comments=[], draft=True), "pr_draft"),
+            (facts(comments=[], head_sha="abc1234"), "head_sha_not_full"),
+            (facts(comments=[], base_ref="release"), "base_not_default_branch"),
+            (facts(comments=[], mergeable=None), "mergeability_unknown"),
+            (facts(comments=[], mergeable=False), "merge_conflict"),
+            (facts(comments=[], commits_meta=[]), "commits_unknown"),
+            (facts(comments=[], commits_meta=[dict(GOOD_COMMIT, author="alice")]), "foreign_commits"),
+            (facts(comments=[], ci=model.CI_NONE), "ci_none"),
+            (facts(comments=[], ci=model.CI_PENDING), "ci_pending"),
+            (facts(comments=[], ci=model.CI_UNKNOWN), "ci_unknown"),
+            (facts(comments=[], ci=model.CI_RED), "ci_red"),
+            (facts(comments=[], ci=None), "ci_not_green"),
+            (facts(comments=[], p1_open=None), "p1_unknown"),
+            (facts(comments=[], p1_open=1), "unresolved_p1"),
+        ]
+        for f, want in cases:
+            for block_on in ("p1", "any"):
+                got = dm.evaluate(f, block_on, "optional")
+                self.assertEqual((got["decision"], got["reasons"]), ("skip", [want]), (want, block_on))
+
     def test_merge_method(self):
         self.assertEqual(dm.parse_merge_method(""), "squash")
         for m in ("squash", "merge", "rebase"):
@@ -436,7 +513,64 @@ class EndToEnd(unittest.TestCase):
     def test_bad_config_exit_2_before_any_call(self):
         self.assertEqual(self.run_merge(REVIEW_LOOP_BLOCK_ON="everything"), 2)
         self.assertEqual(self.run_merge(REVIEW_LOOP_MERGE_METHOD="fast-forward"), 2)
+        self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="Optional"), 2)
+        self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="off"), 2)
         self.assertEqual(self.gh.calls, [])
+
+    def no_codex_comment(self, n=7):
+        self.gh.routes["/repos/%s/issues/%d/comments" % (REPO, n)] = [{"user": {"login": "alice"}, "body": "hi"}]
+
+    def test_codex_review_env_default_and_empty_are_required(self):
+        self.no_codex_comment()
+        for kw in ({}, {"REVIEW_LOOP_CODEX_REVIEW": ""}, {"REVIEW_LOOP_CODEX_REVIEW": "required"}):
+            self.gh.puts[:] = []
+            self.assertEqual(self.run_merge(**kw), 0, kw)
+            self.assertEqual(self.gh.puts, [], kw)
+            self.assertEqual(self.lines(), ["review-loop-dependabot: pr=7 head=aaaaaaaaaaaa result=skip:no_codex_review"])
+            self.assertTrue(self.out.rstrip().endswith(" dry_run=false codex_review=required"), self.out)
+
+    def test_codex_review_optional_merges_an_unreviewed_pr(self):
+        self.no_codex_comment()
+        self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="optional"), 0)
+        self.assertEqual([(p, b) for p, b, _h in self.gh.puts], [(7, {"sha": HEAD, "merge_method": "squash"})])
+        self.assertEqual(self.lines(), ["review-loop-dependabot: pr=7 head=aaaaaaaaaaaa result=merged"])
+        self.assertTrue(self.out.rstrip().endswith(" dry_run=false codex_review=optional"), self.out)
+        # the unresolved-P1 count was still read
+        self.assertIn(("POST", "/graphql"), self.gh.calls)
+
+    def test_codex_review_optional_still_blocks(self):
+        # an open Codex P1 on the head, with no marker comment
+        self.no_codex_comment()
+        self.gh.routes["/repos/%s/pulls/7/reviews" % REPO] = [{"user": {"login": CODEX}, "commit_id": HEAD, "body": "![P1 Badge](x)"}]
+        self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="optional"), 0)
+        self.assertEqual(self.gh.puts, [])
+        self.assertIn("result=skip:unresolved_p1", self.out)
+        # red CI
+        self.gh = FakeGitHub()
+        self.no_codex_comment()
+        self.gh.routes["/repos/%s/commits/%s/check-runs" % (REPO, HEAD)]["check_runs"][0]["conclusion"] = "failure"
+        self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="optional"), 0)
+        self.assertEqual(self.gh.puts, [])
+        self.assertIn("result=skip:ci_red", self.out)
+        # a review that is running for this head
+        self.gh = FakeGitHub()
+        self.gh.routes["/repos/%s/issues/7/comments" % REPO] = [{"user": {"login": CODEX}, "body": marker_body(HEAD, status="running")}]
+        self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="optional"), 0)
+        self.assertEqual(self.gh.puts, [])
+        self.assertIn("result=skip:codex_review_in_progress", self.out)
+        # a human author is never merged, also with --pr
+        self.gh = FakeGitHub()
+        self.gh.add_pr(9, HEAD2, {"login": "alice", "type": "User"})
+        self.no_codex_comment(9)
+        self.assertEqual(self.run_merge(["--pr", "9"], REVIEW_LOOP_CODEX_REVIEW="optional"), 0)
+        self.assertEqual(self.gh.puts, [])
+        self.assertIn("result=skip:not_dependabot", self.out)
+
+    def test_codex_review_optional_comment_read_failure_is_read_failed(self):
+        self.gh.fail["/repos/%s/issues/7/comments" % REPO] = 500
+        self.assertEqual(self.run_merge(REVIEW_LOOP_CODEX_REVIEW="optional"), 1)
+        self.assertEqual(self.gh.puts, [])
+        self.assertEqual(self.lines(), ["review-loop-dependabot: pr=7 head=- result=read_failed"])
 
     def test_no_token_or_headers_in_output(self):
         self.gh.add_pr(8, HEAD2, dict(BOT))
@@ -497,6 +631,19 @@ class WorkflowFile(unittest.TestCase):
             i += 1
         self.assertEqual(runs, 2)
         self.assertIn("gate/ops/review-loop-gate/run_gate.py", self.text())
+
+    def test_codex_review_input_defaults_to_required_and_reaches_the_env(self):
+        lines = self.text().splitlines()
+        start = lines.index("      codex_review:")
+        block = []
+        for line in lines[start + 1:]:
+            if not line.startswith("        "):
+                break
+            block.append(line.strip())
+        self.assertIn("type: string", block)
+        self.assertIn("default: required", block)
+        self.assertEqual(sum(1 for l in lines if "REVIEW_LOOP_CODEX_REVIEW" in l), 1)
+        self.assertIn("          REVIEW_LOOP_CODEX_REVIEW: ${{ inputs.codex_review }}", lines)
 
 
 

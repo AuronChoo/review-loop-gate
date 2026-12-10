@@ -24,6 +24,7 @@ jobs:
       gate_repository: <GATE_REPOSITORY>
       gate_ref: <GATE_SHA_40_HEX>
       block_on: p1
+      codex_review: required  # "optional" where Codex does not review Dependabot PRs
       merge_method: squash
       pr_number: ${{ format('{0}', github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '') }}
       dry_run: ${{ inputs.dry_run == true }}
