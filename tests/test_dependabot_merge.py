@@ -593,7 +593,10 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.gh.puts, [])
         self.assertEqual(self.lines(), ["review-loop-dependabot: pr=7 head=- result=read_failed"])
         pages = [p for m, p in self.gh.calls if m == "GET" and p.startswith(path)]
-        self.assertEqual(len(pages), github_facts.MAX_PAGES)
+        self.assertEqual(
+            [int(re.search(r"[?&]page=([0-9]+)", p).group(1)) for p in pages],
+            list(range(1, github_facts.MAX_PAGES + 1)),
+        )
 
     def test_codex_review_optional_unresolved_p1_thread_blocks_with_no_marker(self):
         thread = {"isResolved": False, "comments": {"nodes": [{"author": {"login": CODEX}, "body": "![P1 Badge](x) fix this"}]}}
