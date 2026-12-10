@@ -350,6 +350,9 @@ def cmd_dependabot_merge(args, env, http):
     repo = env.get("GITHUB_REPOSITORY")
     block_on = dependabot_merge.parse_block_on(env.get("REVIEW_LOOP_BLOCK_ON") or dependabot_merge.BLOCK_ON_P1)
     method = dependabot_merge.parse_merge_method(env.get("REVIEW_LOOP_MERGE_METHOD") or "squash")
+    codex_review = dependabot_merge.parse_codex_review(
+        env.get("REVIEW_LOOP_CODEX_REVIEW") or dependabot_merge.CODEX_REVIEW_REQUIRED
+    )
     dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true"
     own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
     gh = GitHub(env, http)
@@ -368,7 +371,7 @@ def cmd_dependabot_merge(args, env, http):
             continue
         if not single and not dependabot_merge.is_dependabot(facts.get("author")):
             continue
-        verdict = dependabot_merge.evaluate(facts, block_on)
+        verdict = dependabot_merge.evaluate(facts, block_on, codex_review)
         raw_head = facts.get("head_sha")
         head = raw_head.lower() if isinstance(raw_head, str) else ""
         if verdict["decision"] != dependabot_merge.MERGE:
@@ -385,8 +388,8 @@ def cmd_dependabot_merge(args, env, http):
     for row in rows:
         print("%s: pr=%s head=%s result=%s" % ((DEPENDABOT_PREFIX,) + row))
     print(
-        "%s: evaluated=%d merged=%d dropped_prs=%d read_errors=%d dry_run=%s"
-        % (DEPENDABOT_PREFIX, len(rows), merged, dropped, errors, "true" if dry_run else "false")
+        "%s: evaluated=%d merged=%d dropped_prs=%d read_errors=%d dry_run=%s codex_review=%s"
+        % (DEPENDABOT_PREFIX, len(rows), merged, dropped, errors, "true" if dry_run else "false", codex_review)
     )
     return 1 if errors else 0
 

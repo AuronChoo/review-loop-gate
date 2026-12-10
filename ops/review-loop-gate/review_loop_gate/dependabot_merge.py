@@ -4,6 +4,11 @@ Owner rule: a Dependabot PR merges when CI is green and no Codex P1 is unresolve
 L0/L1-only auto-merge limit and the L2/L3 human approval. The author is identified only by the
 GitHub API pull-request user (login and type), never by title, label, branch name or body.
 
+codex_review says whether a Codex review must exist. "required" (default): exactly one Codex marker,
+completed, for the current head. "optional": a PR with no Codex marker comment also passes, for
+repositories where Codex does not review Dependabot PRs. A marker that does exist is checked the
+same way in both modes, and the unresolved-P1 count always applies.
+
 Input is the facts dict of sweep_facts.gather_pr (github_facts.gather_facts plus mergeable, p1_open).
 """
 
@@ -20,6 +25,9 @@ READY = "dependabot_ready"
 BLOCK_ON_P1 = "p1"
 BLOCK_ON_ANY = "any"
 BLOCK_ON = frozenset({BLOCK_ON_P1, BLOCK_ON_ANY})
+CODEX_REVIEW_REQUIRED = "required"
+CODEX_REVIEW_OPTIONAL = "optional"
+CODEX_REVIEW = frozenset({CODEX_REVIEW_REQUIRED, CODEX_REVIEW_OPTIONAL})
 MERGE_METHODS = frozenset({"squash", "merge", "rebase"})
 
 CI_REASONS = {
@@ -63,6 +71,14 @@ def parse_block_on(value):
         return BLOCK_ON_P1
     if value not in BLOCK_ON:
         raise ConfigError("block_on must be p1 or any")
+    return value
+
+
+def parse_codex_review(value):
+    if value is None:
+        return CODEX_REVIEW_REQUIRED
+    if value not in CODEX_REVIEW:
+        raise ConfigError("codex_review must be required or optional")
     return value
 
 
@@ -132,9 +148,10 @@ def _full_head(value):
     return value.lower() if isinstance(value, str) and FULL_SHA_RE.match(value.lower()) else None
 
 
-def evaluate(facts, block_on=BLOCK_ON_P1):
+def evaluate(facts, block_on=BLOCK_ON_P1, codex_review=CODEX_REVIEW_REQUIRED):
     """{"decision": "merge"|"skip", "reason": first failing reason or "dependabot_ready", "reasons": [...]}"""
     block_on = parse_block_on(block_on)
+    codex_review = parse_codex_review(codex_review)
     f = facts if isinstance(facts, dict) else {}
     reasons = []
 
@@ -165,7 +182,14 @@ def evaluate(facts, block_on=BLOCK_ON_P1):
         reasons.append("foreign_commits")
 
     marker, why = _codex_marker(f.get("comments"))
-    if why is not None:
+    # optional: "no Codex marker comment" is not a failure, but only when the comment list was read
+    # (a list). A missing or malformed list stays no_codex_review, so a partial read fails closed.
+    unreviewed = (
+        codex_review == CODEX_REVIEW_OPTIONAL and why == "no_codex_review" and isinstance(f.get("comments"), list)
+    )
+    if unreviewed:
+        pass
+    elif why is not None:
         reasons.append(why)
     elif head is None or not sha_eq(marker.get("commit_sha"), head):
         reasons.append("codex_review_stale_head")
@@ -182,7 +206,12 @@ def evaluate(facts, block_on=BLOCK_ON_P1):
     elif p1 > 0:
         reasons.append("unresolved_p1")
 
-    if block_on == BLOCK_ON_ANY and (marker is None or marker.get("has_unresolved_findings") is not False):
+    # block_on=any reads the marker's flag. With no review (optional mode) there is no finding to block on.
+    if (
+        block_on == BLOCK_ON_ANY
+        and not unreviewed
+        and (marker is None or marker.get("has_unresolved_findings") is not False)
+    ):
         reasons.append("unresolved_findings")
 
     if reasons:
