@@ -190,9 +190,10 @@ def cmd_sweep_plan(args, env, http, clock):
     numbers, dropped = open_prs(gh.get, repo, now=now)
     items, rows, errors = [], [], 0
     bots = {"open": 0, "behind": 0, "unresponsive": 0, "stale_30d": 0}
+    fix_round = cfg.t["max_fix_round_lines"] > 0 or cfg.t["max_new_files_per_round"] > 0
     for pr in numbers:
         try:
-            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post)
+            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post, read_fix_round=fix_round)
         except ApiError as exc:
             errors += 1
             rows.append((pr, "-", "read_failed", str(exc)))

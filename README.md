@@ -132,6 +132,10 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 | `round_cap_p1` | 已到上限，还有未解决的 Codex P1（任何一轮） | escalate | 每个 head 一次 |
 | `round_cap_new_head` | 已到上限又推了新 head、等着再审（sweep 不会再请 Codex） | escalate | 每个 head 一次 |
 | `over_round_cap` | Codex 审过的不同 commit 数超过上限 | escalate | 每个 head 一次 |
+| `breaker_line_bloat` | 计入的文件（见下）改动行数（增加与删除之和）超过 `max_total_lines` | escalate | 每个 head 一次 |
+| `breaker_fix_round_bloat` | 修复轮（见下）在计入的文件里增加的行数超过 `max_fix_round_lines` | escalate | 每个 head 一次 |
+| `breaker_new_files` | 修复轮新增的计入文件数超过 `max_new_files_per_round` | escalate | 每个 head 一次 |
+| `breaker_non_convergence` | 最近 `nonconverging_rounds` 轮的 Codex 发现数没有下降（见下） | escalate | 每个 head 一次 |
 | `approval_needed` | 同 `ready_unmerged`，但等级在 `approval_tiers` | escalate | 每个 head 一次 |
 | `dependabot_behind` | Dependabot PR 的 head 落后于 base 分支（compare API 的 `behind_by` > 0） | owner | 提醒 |
 | `dependabot_unresponsive` | 非 bot 用户留言 `@dependabot rebase`／`@dependabot recreate` 超过 `dependabot_response_hours`，之后既没有新 head 也没有 Dependabot 的回复 | owner | 提醒 |
@@ -139,17 +143,22 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 | `owner_unresponsive` | 某类提醒已发满 `max_reminders` 次，再过 `remind_every_hours` 仍没变化 | supervisor | 每个 head 每类一次 |
 
 - 审完但结论未知：Codex 审完了当前 head（PR review 或回执），但 head 上没有可用的状态标记（看不出发现是否已解决）时，sweep 不发任何收尾类事件（`ready_unmerged`、`approval_needed`、`round_cap_reached`），也不发 CI 类提醒；只有独立读到的未解决 P1 仍按 P1 规则处理。
+- 断路器：review loop 不收敛时请人决定。四个都是可选的，阈值默认 `0`，即关闭；不设阈值时 sweep 的行为与以前完全相同。
+  - 计入的文件：不算 `docs/` 或 `tests/` 开头的路径，不算路径里含 `/tests/`、`/test/`、`.test.`、`.spec.` 的文件，不算 `.md` 文件，也不算锁文件（`package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`poetry.lock`、`uv.lock`、`Cargo.lock`、`go.sum`）。三个规模类断路器（新文件计数也一样）只用这一条规则。
+  - 修复轮：从最后一个 Codex 审过的 PR commit 到还没审过的当前 head，读 `GET /repos/{repo}/compare/{base}...{head}`。只有 `max_fix_round_lines` 或 `max_new_files_per_round` 打开时才读，Dependabot PR 不读。当前 head 已审过、之前没有审过的 PR commit、两者之间有 merge commit，或读取失败时不计量，也不发事件；读取失败不计入 `read_errors`。compare API 最多列 300 个文件，所以很大的一轮按下限计量。
+  - 不收敛：Codex 的发现是 Codex 写的顶层行内 review comment（回复不算），按 `original_commit_id` 归到 Codex 审过的 PR commit，一个 commit 一轮。最近 N 轮（N = `nonconverging_rounds`）的发现数逐轮不降，且最后一轮不是 0 时触发。审过的 commit 已不在 PR 里（例如 force push 之后），或某条 Codex 发现对不上任何一轮时，不判断。
+  - Dependabot PR 与 draft PR 永远不触发。触发后排在轮数上限三类之后，并取代这个 head 上所有发给 owner 的事件，它自己那一次发过之后也一样；`approval_needed` 与轮数上限三类照旧。发过之后以 head 上的 commit status `review-loop/sweep-breaker_*` 为准。即使计量后来不再超过阈值，这个 head 也不再发 owner 事件（含 `draft_idle` 与 `owner_unresponsive`）。例如 Codex 审完了这个 head，修复轮不再计量。推了新 head 才重新开始。把某个断路器的阈值设回 `0`，它的这条记录也不再起作用。事件新增字段 `breaker`：`{"name": 阈值名, "value": 实测值, "threshold": 阈值}`，其他事件为 `null`；`summary` 末尾也写上这三个值。
 - Dependabot 标记：只看作者通过 `dependabot[bot]`／`Bot` 精确校验的 open PR，三种情况互相独立（一个 PR 可同时有多种）：
   - `behind`：`GET /repos/{repo}/compare/{base_ref}...{head_sha}` 的 `behind_by` > 0。只对 Dependabot PR 读取；读不到按「未知」处理，不算落后。
   - `rebase_unanswered`：非 bot 用户的 PR 留言里有 `@dependabot rebase` 或 `@dependabot recreate`（不分大小写，作为命令），超过 `dependabot_response_hours` 后，head 推送时间仍不晚于该留言，且 Dependabot 之后没有留言。draft 的 Dependabot PR 同样读取 head 推送时间，所以之后的新 commit（即使 Dependabot 没有留言）也算已回应；其他 draft PR 照旧不读 commit 列表。
   - `stale_30d`：PR 创建超过 `dependabot_stale_days` 天。
   三类事件排在所有原有候选之后：同一 PR 有更高优先级的事件时仍由它占用本次唯一的名额；提醒、间隔和 `owner_unresponsive` 规则与其他提醒相同。Dependabot PR 不需要人工批准，这三类事件都只发给 owner。事件里新增字段 `dependabot`：Dependabot PR 为 `{"behind": true|false|null, "rebase_unanswered": bool, "stale_30d": bool}`，其他 PR 为 `null`。
 - Dependabot 计数：每次 sweep-plan 按本次读取到的全部 open PR（不只是有事件的 PR）计数，固定在 stdout 与 step summary 各输出一行 `dependabot: open=N behind=B unresponsive=U stale_30d=S`（为 0 也输出；`behind` 只计确认落后的），plan JSON 里有同样计数的 `dependabot` 对象。
-- 提醒：同一 head 同一类最多 `max_reminders` 次，间隔至少 `remind_every_hours`；之后只给 `supervisor` 发一次 `owner_unresponsive`（未设 `supervisor` 就不发）。只有 `escalate` 的四类会请人决定。
+- 提醒：同一 head 同一类最多 `max_reminders` 次，间隔至少 `remind_every_hours`；之后只给 `supervisor` 发一次 `owner_unresponsive`（未设 `supervisor` 就不发）。只有 `escalate` 的八类（轮数上限三类、`approval_needed`、四个断路器）会请人决定。
 - 轮数：Codex 审完的不同 commit 数（Codex 的 PR review、`Reviewed commit` 回执、已完成的状态标记；短 SHA 按前缀合并）。上限 L0=1、L1=2、L2=3、L3=3。等级：PR 标签 `risk:Lx` 决定基准（可以调低），没有标签时用 `default_tier`；PR 正文的 `risk_tier: Lx` 只能调高；改动 `.github/workflows/` 一律 L3。未解决的 P1：Codex 开的、还没 resolve 的 P1 review thread（任何一轮都算，经 GraphQL 分页读取，最多 10 页、每页 100 个），加上当前 head 上 Codex review 正文里的 P1 标记。只要存在未解决的 P1，不论 Codex 状态标记怎么写（甚至没有标记），都按「有未解决发现」处理：没到上限发 `findings_unaddressed`，到上限发 `round_cap_p1`，绝不发 `ready_unmerged` 或 `approval_needed`。任何一页读不到、页数用尽或分页信息不完整时，不使用部分计数，改为 Codex 所有轮次的行内 P1 都算（宁可升级，不让 owner 直接收尾）。只认 Codex 自己写的内容。
 - 去重与上限：每发出一个事件（POST 2xx 之后）在 PR head 写一个 commit status，context 为 `review-loop/sweep-<slot>`，description 为 `event_id`。新 head 从零开始。`event_id` 由 repo、PR、head、slot、第几次决定，两个并发运行算出同一个 id，接收端去重。gate 的 CI 判断忽略 `review-loop/` 开头的 status。
 - 不会成环：sweep 只读 PR、只写 commit status；commit status 不会触发调用方的 workflow；sweep 自己从不留言、不重新触发 Codex 或 CI。
-- 阈值（`thresholds` 输入，`key=整数` 逗号分隔，越界即失败）：`codex_wait_minutes=45`、`findings_hours=3`、`ci_red_hours=3`、`ci_stuck_hours=6`、`conflict_hours=6`、`ready_hours=4`、`draft_hours=48`、`remind_every_hours=12`、`max_reminders=2`、`max_events=20`（每次运行最多发几个，其余下次）、`dependabot_response_hours=6`（1–168）、`dependabot_stale_days=30`（1–365）。
+- 阈值（`thresholds` 输入，`key=整数` 逗号分隔，越界即失败）：`codex_wait_minutes=45`、`findings_hours=3`、`ci_red_hours=3`、`ci_stuck_hours=6`、`conflict_hours=6`、`ready_hours=4`、`draft_hours=48`、`remind_every_hours=12`、`max_reminders=2`、`max_events=20`（每次运行最多发几个，其余下次）、`dependabot_response_hours=6`（1–168）、`dependabot_stale_days=30`（1–365）、`max_total_lines=0`（1–99999）、`max_fix_round_lines=0`（1–99999）、`max_new_files_per_round=0`（1–200）、`nonconverging_rounds=0`（2–10）。这四个断路器阈值也接受 `0`，即关闭。讨论过的取值（`max_total_lines=600`、`max_fix_round_lines=150`、`max_new_files_per_round=3`、`nonconverging_rounds=2`）不是默认值；要用的 repo 自己在 `thresholds` 里设。
 - open PR 超过 50 个时按创建顺序分成每组 50 个的窗口，本次处理第 `(当前 Unix 秒 // 3600) % 窗口数` 组，`dropped_prs` 只计本组以外的 PR。每小时运行一次时，连续「窗口数」个小时内每个 open PR 都会被处理一次；运行间隔与窗口数有公因数（例如每 2 小时运行、2 个窗口）时有的窗口轮不到，所以 open PR 超过 50 个的 repo 应每小时运行。
 - 权限与 gate 相同，唯一写权限是 `statuses: write`。Plan 一步不拿任何 webhook secret；Deliver 一步投递前再读一次 PR，head 变了或 PR 关了就不发。单个 PR 读取或投递出错只记一笔，不影响其他 PR（job 最后标红）。「head 推上来的时间」取 commit 的 committer 时间与该 head 第一个 check run 开始时间中较晚者（rebase 或 cherry-pick 会保留旧的 committer 时间）。
 - `own_workflows` 默认 `Review Loop,Review Loop Sweep,Dependabot Merge`：gate、sweep 与 Dependabot 合并三个 workflow 都不算 CI。gate 与 sweep 的默认值同步改成这三个名字；只升其中一个的调用方，在没有其他 CI 的 repo 上会一直是 `ci_pending`，所以两者要一起升。
