@@ -5,9 +5,9 @@ import os
 import tempfile
 import unittest
 
-from test_sweep import CODEX, CODEX_GQL, CODEX_SUMMARY, H, HEAD, NOW, OLD, REPO, FakeGitHub, cfg, env, facts, iso, marker, planned, types
+from test_sweep import CODEX, CODEX_GQL, CODEX_SUMMARY, H, HEAD, M, NOW, OLD, REPO, FakeGitHub, cfg, env, facts, iso, marker, planned, types
 
-from review_loop_gate import sweep, sweep_facts  # noqa: E402
+from review_loop_gate import model, sweep, sweep_facts  # noqa: E402
 
 import run_gate  # noqa: E402
 
@@ -133,6 +133,107 @@ class Breakers(unittest.TestCase):
         for f, before in owner_cases:
             self.assertEqual(types(f), before)
             self.assertEqual(types(f, c), [b])
+
+
+class FiredBreaker(unittest.TestCase):
+    """A breaker entry in the head's ledger keeps owner events off that head after the measurement stops tripping."""
+
+    # facts in which an owner event is due, and the candidate types without any breaker
+    OWNER_DUE = (
+        (dict(), ["ready_unmerged"]),
+        (dict(marker=marker(any_=True, unresolved=True), marker_updated_at=NOW - 4 * H), ["findings_unaddressed"]),
+        (dict(ci=model.CI_RED), ["ci_red_stale"]),
+        (dict(ci=model.CI_PENDING, marker_updated_at=NOW - 7 * H), ["ci_stuck"]),
+        (dict(mergeable=False, marker_updated_at=NOW - 7 * H), ["merge_conflict"]),
+        (dict(reviewed=[C1, C2, HEAD], marker=marker(any_=True, unresolved=True)), ["round_cap_reached"]),
+        (dict(reviewed=[OLD], marker=marker(OLD), head_pushed_at=NOW - 3 * H), ["codex_request", "codex_unresponsive"]),
+        (dict(draft=True, updated_at=NOW - 49 * H), ["draft_idle"]),
+    )
+
+    def test_fix_round_breaker_then_codex_finishes_the_head(self):
+        c = cfg(thresholds="max_fix_round_lines=150")
+        b = "breaker_fix_round_bloat"
+        # sweep 1: Codex reviewed C1 and is reviewing the head; the fix round is past the threshold
+        f = facts(reviewed=[C1], marker=marker(status="in_progress"), marker_updated_at=NOW - 2 * H, fix_round={"lines": 200, "new_files": 0})
+        self.assertEqual(planned(f, c)["type"], b)
+        # sweep 2: Codex finished the head, so no fix round is measured and no breaker trips
+        for done, reminder in ((marker(), "ready_unmerged"), (marker(any_=True, unresolved=True), "findings_unaddressed")):
+            f = facts(reviewed=[C1, HEAD], marker=done, fix_round=None, ledger={b: [NOW - H]})
+            self.assertEqual(sweep.tripped_breakers(f, c), [])
+            self.assertEqual(sweep.fired_breakers(f, c), [b])
+            self.assertEqual(types(f, c), [], reminder)
+            self.assertIsNone(planned(f, c), reminder)
+            # the same facts on a head with no breaker entry get the owner reminder
+            f["ledger"] = {}
+            self.assertEqual(planned(f, c)["type"], reminder)
+
+    def test_every_breaker_and_every_owner_type(self):
+        for kind, setting, _over, _value, quiet in CASES:
+            c = cfg(thresholds=setting)
+            for due, before in self.OWNER_DUE:
+                f = facts(**dict(quiet, **due))
+                self.assertEqual(types(f, c), before, (kind, before))
+                f["ledger"] = {kind: [NOW - H]}
+                self.assertEqual(types(f, c), [], (kind, before))
+                self.assertIsNone(planned(f, c), (kind, before))
+
+    def test_escalations_and_approval_stay(self):
+        b = "breaker_line_bloat"
+        c = cfg(thresholds="max_total_lines=600")
+        fired = dict(counted_lines=10, ledger={b: [NOW - H]})
+        self.assertEqual(types(facts(tier=3, **fired), c), ["approval_needed"])
+        self.assertEqual(planned(facts(tier=3, **fired), c)["type"], "approval_needed")
+        self.assertEqual(types(facts(reviewed=[C1, C2, HEAD], p1_open=1, **fired), c), ["round_cap_p1"])
+        self.assertEqual(types(facts(reviewed=[C1, C2, "3" * 40, HEAD], **fired), c), ["over_round_cap"])
+        f = facts(reviewed=[C1, C2, "3" * 40], marker=marker("3" * 40), head_pushed_at=NOW - H, **fired)
+        self.assertEqual(types(f, c), ["round_cap_new_head"])
+
+    def test_no_supervisor_event_about_a_replaced_owner_type(self):
+        c = cfg(thresholds="max_total_lines=600")
+        f = facts(counted_lines=10, ledger={"ready_unmerged": [NOW - 30 * H, NOW - 13 * H]})
+        self.assertEqual(planned(f, c)["type"], "owner_unresponsive")
+        f["ledger"]["breaker_line_bloat"] = [NOW - 40 * H]
+        self.assertIsNone(planned(f, c))
+
+    def test_head_without_a_breaker_entry_behaves_as_before(self):
+        on = cfg(thresholds=ALL_ON)
+        quiet = dict(counted_lines=600, fix_round={"lines": 150, "new_files": 3}, round_findings=[3, 2])
+        ledgers = (
+            {},
+            {"ready_unmerged": [NOW - 13 * H]},
+            {"codex_request": [NOW - 50 * M], "findings_unaddressed": [NOW - 30 * H, NOW - 13 * H]},
+            {"approval_needed": [NOW - H], "over_round_cap": [NOW - H], "owner_unresponsive.ready_unmerged": [NOW - H]},
+        )
+        for due, before in self.OWNER_DUE:
+            for ledger in ledgers:
+                f = facts(ledger=ledger, **dict(quiet, **due))
+                self.assertEqual(sweep.fired_breakers(f, on), [])
+                self.assertEqual(types(f, on), before)
+                self.assertEqual(planned(f, on), planned(f), (before, ledger))
+
+    def test_threshold_zero_turns_the_entry_off(self):
+        every = {kind: [NOW - H] for kind, _key, _measure, _at in sweep.BREAKERS}
+        self.assertEqual(sweep.fired_breakers(facts(ledger=every), cfg()), [])
+        self.assertEqual(types(facts(ledger=every)), ["ready_unmerged"])
+        self.assertEqual(planned(facts(ledger=every))["type"], "ready_unmerged")
+        # each entry counts only while its own breaker is on
+        c = cfg(thresholds="max_fix_round_lines=150")
+        self.assertEqual(types(facts(ledger={"breaker_line_bloat": [NOW - H]}), c), ["ready_unmerged"])
+        self.assertEqual(sweep.fired_breakers(facts(ledger=every), cfg(thresholds=ALL_ON)), [b[0] for b in sweep.BREAKERS])
+
+    def test_dependabot_pr_ignores_an_entry(self):
+        c = cfg(thresholds=ALL_ON)
+        f = facts(author=BOT, ledger={"breaker_line_bloat": [NOW - H]})
+        self.assertEqual(sweep.fired_breakers(f, c), [])
+        self.assertEqual(types(f, c), ["ready_unmerged"])
+
+    def test_tripped_and_fired_together_send_the_other_breaker_once(self):
+        c = cfg(thresholds="max_total_lines=600,nonconverging_rounds=2")
+        f = facts(counted_lines=742, round_findings=[2, 2], ledger={"breaker_line_bloat": [NOW - H]})
+        self.assertEqual(types(f, c), ["breaker_line_bloat", "breaker_non_convergence"])
+        self.assertEqual(planned(f, c)["type"], "breaker_non_convergence")
+        f["ledger"]["breaker_non_convergence"] = [NOW - H]
+        self.assertIsNone(planned(f, c))
 
 
 class NonconvergingRun(unittest.TestCase):
@@ -352,6 +453,51 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.gh.statuses[-1]["context"], "review-loop/sweep-breaker_fix_round_bloat")
         rc_, plan = self.run_plan(REVIEW_LOOP_THRESHOLDS="max_fix_round_lines=150")
         self.assertEqual(plan["items"], [])
+
+    def reviewing_then_done(self, unresolved, **kw):
+        """Sweep 1 runs while Codex reviews the head of fix_round_pr() and its event is delivered. Codex
+        then finishes that head and the gate's own notify goes out. Returns the types that sweep 1 and
+        the next sweep plan."""
+        r = "/repos/%s" % REPO
+        self.fix_round_pr()
+        summary = self.gh.routes["%s/issues/7/comments" % r][0]
+        summary["body"] = (CODEX_SUMMARY % HEAD).replace('"status":"completed"', '"status":"in_progress"')
+        rc_, plan = self.run_plan(**kw)
+        first = [i["payload"]["type"] for i in plan["items"]]
+        self.assertEqual(run_gate.main(["sweep-deliver", "--in", self.plan], env=env(), http=self.gh), 0)
+        done = CODEX_SUMMARY % HEAD
+        summary["body"] = done if unresolved else done.replace("true", "false")
+        self.gh.routes["%s/pulls/7/reviews" % r].append({"user": {"login": CODEX}, "commit_id": HEAD, "body": "x"})
+        rc_, plan = self.run_plan(**kw)
+        self.assertEqual([i["mode"] for i in plan["items"]], ["gate"])
+        self.assertEqual(run_gate.main(["sweep-deliver", "--in", self.plan], env=env(), http=self.gh), 0)
+        rc_, plan = self.run_plan(**kw)
+        return first, [i["payload"]["type"] for i in plan["items"]]
+
+    def test_fired_fix_round_breaker_keeps_the_owner_quiet_after_codex_finishes_the_head(self):
+        on = dict(REVIEW_LOOP_THRESHOLDS="max_fix_round_lines=150")
+        for unresolved, reminder in ((True, "findings_unaddressed"), (False, "ready_unmerged")):
+            self.gh = RecordingGitHub()
+            first, later = self.reviewing_then_done(unresolved, **on)
+            self.assertEqual(first, ["breaker_fix_round_bloat"], reminder)
+            ledger = [s["context"] for s in self.gh.statuses if s["sha"] == HEAD and s["state"] == "success"]
+            self.assertIn("review-loop/sweep-breaker_fix_round_bloat", ledger)
+            # the head is reviewed now: no fix round is read again, so the breaker itself no longer trips
+            self.assertEqual(len(self.compares()), 1)
+            self.assertEqual(later, [], reminder)
+            # with the breaker turned off, the same head gets the owner reminder
+            rc_, plan = self.run_plan()
+            self.assertEqual([i["payload"]["type"] for i in plan["items"]], [reminder])
+
+    def test_head_without_a_breaker_entry_gets_the_owner_reminder_as_before(self):
+        # the breaker is on, but the fix round (200 lines) stays under the threshold, so nothing fired
+        for unresolved, reminder in ((True, "findings_unaddressed"), (False, "ready_unmerged")):
+            for thresholds in ("max_fix_round_lines=500", ""):
+                self.gh = RecordingGitHub()
+                first, later = self.reviewing_then_done(unresolved, REVIEW_LOOP_THRESHOLDS=thresholds)
+                self.assertEqual(first, ["codex_request"], (reminder, thresholds))
+                self.assertEqual(later, [reminder], (reminder, thresholds))
+                self.assertFalse([s for s in self.gh.statuses if "breaker" in s["context"]])
 
     def test_compare_failure_sends_nothing_and_is_not_a_read_error(self):
         self.fix_round_pr()

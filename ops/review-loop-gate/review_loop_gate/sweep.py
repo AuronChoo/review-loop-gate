@@ -3,7 +3,8 @@
 Input is one facts dict per open PR (sweep_facts.gather_pr), the time, and a Config. The ledger in the
 facts is the set of earlier sweep events on the PR head: commit statuses with context
 "review-loop/sweep-<slot>", state "success", created_at = when it was sent. A new head starts an empty
-ledger, so every limit below is per head.
+ledger, so every limit below is per head. A breaker entry in the ledger also keeps owner events off
+that head (fired_breakers).
 
 Audiences: "owner" (the owner bot and cc), "supervisor" (the dispatcher bot, when an owner bot stays
 silent), "escalate" (the human approver; only the round cap, the approval tiers and the opt-in breakers
@@ -254,6 +255,19 @@ def tripped_breakers(f, cfg):
     return out
 
 
+def fired_breakers(f, cfg):
+    """Enabled breaker types whose event is already in this head's ledger, in table order.
+
+    A measurement can stop tripping on the same head: Codex finishes the head (no fix round is left,
+    the finding counts change), a compare read fails, the base or a threshold changes. The ledger entry
+    stays, so the head stays closed to owner reminders until a new head starts an empty ledger. A draft
+    head counts too. A threshold of 0 turns the breaker and this record off; a Dependabot PR never has one.
+    """
+    if is_dependabot(f.get("author")):
+        return []
+    return [kind for kind, key, _measure, _at in BREAKERS if cfg.t[key] and _sent(f.get("ledger"), kind)]
+
+
 def dependabot_flags(f, now, cfg):
     """{"behind": bool|None, "rebase_unanswered": bool, "stale_30d": bool} for an open Dependabot PR, else None.
 
@@ -295,7 +309,8 @@ def classify(f, now, cfg):
 
     Dependabot flags come after every review/CI/landing candidate, so they only get the slot when
     nothing earlier is due. A tripped breaker follows the round-cap escalations and replaces every owner
-    candidate, so the head gets no owner reminder once a breaker has fired.
+    candidate. A breaker that already fired on this head (fired_breakers) removes the owner candidates
+    too, even when it no longer trips, so the head gets no owner reminder once a breaker has fired.
     """
     head = f.get("head_sha")
     if f.get("pr_state") != "open" or f.get("from_fork") is not False:
@@ -304,7 +319,7 @@ def classify(f, now, cfg):
         return []
     review = _review_candidates(f, now, cfg)
     tripped = tripped_breakers(f, cfg)
-    if tripped:
+    if tripped or fired_breakers(f, cfg):
         age = _age(now, f.get("head_pushed_at")) or 0
         kept = [c for c in review if TYPES[c[0]][0] != OWNER]
         cap = [c for c in kept if c[0] in ROUND_CAP_TYPES]
