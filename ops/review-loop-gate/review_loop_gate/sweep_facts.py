@@ -8,7 +8,7 @@ from .dependabot_merge import DEPENDABOT_LOGIN, is_dependabot
 from .github_facts import ApiError, gather_facts, paged
 from .marker import CODEX_LOGIN, MARKER, parse_review_state, sha_eq
 from . import model
-from .sweep import CONTEXT_PREFIX
+from .sweep import CONTEXT_PREFIX, counted_file, rounds_of
 
 GATE_CONTEXTS = frozenset(model.STATUS_CONTEXT_PREFIX + d for d in model.NOTIFY_DECISIONS)
 
@@ -222,6 +222,71 @@ def p1_open(review_comments, reviews, head, threads_count):
     return threads_count + bodies
 
 
+def counted_lines(files, fields=("additions", "deletions")):
+    """Sum of `fields` over the files that sweep.counted_file() counts; None if any entry is unusable."""
+    if not isinstance(files, list):
+        return None
+    total = 0
+    for f in files:
+        if not isinstance(f, dict) or not isinstance(f.get("filename"), str):
+            return None
+        if counted_file(f["filename"]):
+            values = [f.get(k) for k in fields]
+            if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in values):
+                return None
+            total += sum(values)
+    return total
+
+
+def fix_round(api_get, repo, commits, reviewed, head):
+    """{"lines", "new_files"} added in counted files since the last Codex-reviewed PR commit, else None.
+
+    None when the head is reviewed, no earlier PR commit is, a later commit is not single-parent (a merge
+    would count the base branch's changes), or the compare read fails or is unusable.
+    """
+    shas = [c.get("sha") if isinstance(c, dict) else None for c in commits]
+    if any(sha_eq(r, head) for r in reviewed):
+        return None
+    marks = [i for i, sha in enumerate(shas) if not sha_eq(sha, head) and any(sha_eq(sha, r) for r in reviewed)]
+    if not marks:
+        return None
+    later = commits[marks[-1] + 1 :]
+    if not all(isinstance(c, dict) and isinstance(c.get("parents"), list) and len(c["parents"]) == 1 for c in later):
+        return None
+    try:
+        data = api_get("/repos/%s/compare/%s...%s" % (repo, shas[marks[-1]].lower(), head))
+    except ApiError:
+        return None
+    files = data.get("files") if isinstance(data, dict) else None
+    lines = counted_lines(files, ("additions",))
+    if lines is None:
+        return None
+    added = sum(1 for f in files if counted_file(f["filename"]) and f.get("status") == "added")
+    return {"lines": lines, "new_files": added}
+
+
+def round_findings(review_comments, reviewed, full_shas):
+    """Codex top-level inline comments per reviewed PR commit, oldest round first; None when not judgeable.
+
+    None when a reviewed commit is no longer in the PR, or a Codex comment names no reviewed PR commit.
+    """
+    rounds = [sha for sha in full_shas if any(sha_eq(sha, r) for r in reviewed)]
+    if len(rounds) != rounds_of(reviewed):
+        return None
+    counts = [0] * len(rounds)
+    for c in review_comments:
+        if not isinstance(c, dict):
+            return None
+        user = c.get("user") if isinstance(c.get("user"), dict) else {}
+        if not _is_codex(user.get("login")) or c.get("in_reply_to_id") is not None:
+            continue
+        hits = [i for i, sha in enumerate(rounds) if sha_eq(c.get("original_commit_id"), sha)]
+        if not hits:
+            return None
+        counts[hits[0]] += 1
+    return counts
+
+
 def commits_meta(commits):
     """Per-commit provenance: API author and committer logins and the signature verdict. None-safe."""
     out = []
@@ -283,7 +348,7 @@ def gate_sent(statuses):
     )
 
 
-def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None):
+def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None, read_fix_round=False):
     raw = api_get("/repos/%s/pulls/%d" % (repo, pr))
     if not isinstance(raw, dict):
         raise ApiError("pull request payload is not an object")
@@ -331,4 +396,8 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None):
     facts["p1_open"] = p1_open(review_comments, reviews, head, threads)
     files = paged(api_get, "/repos/%s/pulls/%d/files" % (repo, pr))
     facts["files"] = [f.get("filename") for f in files if isinstance(f, dict)]
+    facts["counted_lines"] = counted_lines(files)
+    facts["round_findings"] = round_findings(review_comments, facts["reviewed"], full)
+    reads = read_fix_round and not dependabot
+    facts["fix_round"] = fix_round(api_get, repo, commits, facts["reviewed"], head) if reads else None
     return facts

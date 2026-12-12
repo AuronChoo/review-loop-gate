@@ -6,7 +6,8 @@ facts is the set of earlier sweep events on the PR head: commit statuses with co
 ledger, so every limit below is per head.
 
 Audiences: "owner" (the owner bot and cc), "supervisor" (the dispatcher bot, when an owner bot stays
-silent), "escalate" (the human approver; only the round cap and approval tiers go there).
+silent), "escalate" (the human approver; only the round cap, the approval tiers and the opt-in breakers
+go there).
 """
 
 import hashlib
@@ -44,6 +45,10 @@ TYPES = {
     "round_cap_new_head": (ESCALATE, ONCE),
     "over_round_cap": (ESCALATE, ONCE),
     "approval_needed": (ESCALATE, ONCE),
+    "breaker_line_bloat": (ESCALATE, ONCE),
+    "breaker_fix_round_bloat": (ESCALATE, ONCE),
+    "breaker_new_files": (ESCALATE, ONCE),
+    "breaker_non_convergence": (ESCALATE, ONCE),
     "dependabot_behind": (OWNER, REMIND),
     "dependabot_unresponsive": (OWNER, REMIND),
     "dependabot_stale": (OWNER, REMIND),
@@ -64,6 +69,10 @@ SUMMARY = {
     "round_cap_new_head": "round cap reached and a new head waits for review; another round needs approval",
     "over_round_cap": "Codex reviewed more heads than the round cap allows",
     "approval_needed": "ready to merge, but its risk tier needs human approval",
+    "breaker_line_bloat": "the PR changes more lines than allowed (docs, tests and lockfiles not counted); needs a human decision",
+    "breaker_fix_round_bloat": "the fix round since the last Codex review adds more lines than allowed; needs a human decision",
+    "breaker_new_files": "the fix round since the last Codex review adds more new files than allowed; needs a human decision",
+    "breaker_non_convergence": "Codex findings did not go down over the last rounds; the review loop is not converging",
     "dependabot_behind": "Dependabot PR is behind its base branch; ask Dependabot to rebase it",
     "dependabot_unresponsive": "a rebase or recreate request to Dependabot got no new commit and no reply",
     "dependabot_stale": "Dependabot PR has been open longer than the stale limit; land it or close it",
@@ -86,6 +95,10 @@ DEFAULTS = {
     "max_events": 20,
     "dependabot_response_hours": 6,
     "dependabot_stale_days": 30,
+    "max_total_lines": 0,
+    "max_fix_round_lines": 0,
+    "max_new_files_per_round": 0,
+    "nonconverging_rounds": 0,
 }
 LIMITS = {
     "codex_wait_minutes": (10, 1440),
@@ -100,7 +113,22 @@ LIMITS = {
     "max_events": (1, 100),
     "dependabot_response_hours": (1, 168),
     "dependabot_stale_days": (1, 365),
+    "max_total_lines": (1, 99999),
+    "max_fix_round_lines": (1, 99999),
+    "max_new_files_per_round": (1, 200),
+    "nonconverging_rounds": (2, 10),
 }
+
+# type, threshold key (0 = off), measured value from the facts (None = unknown), fires at the threshold
+# (True) or only above it (False)
+BREAKERS = (
+    ("breaker_line_bloat", "max_total_lines", lambda f: f.get("counted_lines"), False),
+    ("breaker_fix_round_bloat", "max_fix_round_lines", lambda f: (f.get("fix_round") or {}).get("lines"), False),
+    ("breaker_new_files", "max_new_files_per_round", lambda f: (f.get("fix_round") or {}).get("new_files"), False),
+    ("breaker_non_convergence", "nonconverging_rounds", lambda f: nonconverging_run(f.get("round_findings")), True),
+)
+ROUND_CAP_TYPES = ("over_round_cap", "round_cap_p1", "round_cap_new_head")
+LOCKFILES = frozenset({"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock", "Cargo.lock", "go.sum"})
 
 _TIER_RE = re.compile(r"\AL([0-3])\Z")
 _LABEL_TIER_RE = re.compile(r"\Arisk[ :/_-]?L([0-3])\Z", re.IGNORECASE)
@@ -128,7 +156,7 @@ def parse_tiers(value):
 
 
 def parse_thresholds(value):
-    """'key=int,key=int' over DEFAULTS keys only; unknown keys, bad numbers and out-of-range values fail."""
+    """'key=int,key=int' over DEFAULTS keys only; unknown keys, bad numbers and out-of-range values fail (0 turns a breaker off)."""
     out = dict(DEFAULTS)
     text = (value or "").strip()
     if not text:
@@ -139,7 +167,8 @@ def parse_thresholds(value):
         if not sep or key not in DEFAULTS or not re.match(r"\A[0-9]{1,5}\Z", raw):
             raise ConfigError("bad threshold entry")
         low, high = LIMITS[key]
-        if not low <= int(raw) <= high:
+        off = int(raw) == 0 and any(key == b[1] for b in BREAKERS)
+        if not (low <= int(raw) <= high or off):
             raise ConfigError("threshold %s out of range" % key)
         out[key] = int(raw)
     return out
@@ -190,6 +219,41 @@ def _age(now, ts):
     return None if not isinstance(ts, (int, float)) else max(0, int(now - ts))
 
 
+def _count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def counted_file(path):
+    """Whether a changed file counts toward the size breakers: not docs, tests, Markdown or a lockfile."""
+    if not isinstance(path, str) or path.startswith(("docs/", "tests/")) or path.endswith(".md"):
+        return False
+    if any(part in path for part in ("/tests/", "/test/", ".test.", ".spec.")):
+        return False
+    return path.rsplit("/", 1)[-1] not in LOCKFILES
+
+
+def nonconverging_run(counts):
+    """Rounds in the trailing run whose Codex finding count never drops; 0 if the last round has none."""
+    if not isinstance(counts, list) or not counts or not all(_count(n) for n in counts) or counts[-1] == 0:
+        return 0
+    run = 1
+    while run < len(counts) and counts[-run - 1] <= counts[-run]:
+        run += 1
+    return run
+
+
+def tripped_breakers(f, cfg):
+    """[(type, {"name", "value", "threshold"}), ...] for each enabled breaker past its threshold, in table order."""
+    if f.get("draft") is not False or is_dependabot(f.get("author")):
+        return []
+    out = []
+    for kind, key, measure, at_threshold in BREAKERS:
+        limit, value = cfg.t[key], measure(f)
+        if limit and _count(value) and (value >= limit if at_threshold else value > limit):
+            out.append((kind, {"name": key, "value": value, "threshold": limit}))
+    return out
+
+
 def dependabot_flags(f, now, cfg):
     """{"behind": bool|None, "rebase_unanswered": bool, "stale_30d": bool} for an open Dependabot PR, else None.
 
@@ -230,14 +294,22 @@ def classify(f, now, cfg):
     """Candidate (type, age_seconds) pairs in priority order, before the ledger is applied.
 
     Dependabot flags come after every review/CI/landing candidate, so they only get the slot when
-    nothing earlier is due.
+    nothing earlier is due. A tripped breaker follows the round-cap escalations and replaces every owner
+    candidate, so the head gets no owner reminder once a breaker has fired.
     """
     head = f.get("head_sha")
     if f.get("pr_state") != "open" or f.get("from_fork") is not False:
         return []
     if not isinstance(head, str) or not FULL_SHA_RE.match(head.lower()):
         return []
-    return _review_candidates(f, now, cfg) + _dependabot_candidates(f, now, cfg)
+    review = _review_candidates(f, now, cfg)
+    tripped = tripped_breakers(f, cfg)
+    if tripped:
+        age = _age(now, f.get("head_pushed_at")) or 0
+        kept = [c for c in review if TYPES[c[0]][0] != OWNER]
+        cap = [c for c in kept if c[0] in ROUND_CAP_TYPES]
+        review = cap + [(kind, age) for kind, _ in tripped] + [c for c in kept if c[0] not in ROUND_CAP_TYPES]
+    return review + _dependabot_candidates(f, now, cfg)
 
 
 def _review_candidates(f, now, cfg):
@@ -362,7 +434,7 @@ def event_id(repo, pr, head_sha, kind, slot, attempt):
     return out
 
 
-def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None):
+def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None, breaker=None):
     audience = TYPES[kind][0]
     head = f["head_sha"].lower()
     tier = f.get("tier")
@@ -371,6 +443,8 @@ def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None):
     findings = {k: marker[k] for k in ("has_any_findings", "has_unresolved_findings") if on_head and isinstance(marker.get(k), bool)}
     about = slot.split(".", 1)[1] if kind == "owner_unresponsive" else None
     text = SUMMARY[kind] + (" (%s)" % about if about else "")
+    if breaker:
+        text += " (%(name)s: %(value)d, threshold %(threshold)d)" % breaker
     return {
         "schema": SCHEMA,
         "event_id": event_id(repo, f["pr"], head, kind, slot, attempt),
@@ -394,6 +468,7 @@ def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None):
         "findings": findings,
         "codex": {"status": marker.get("status") if on_head else None, "on_head": bool(on_head)},
         "dependabot": dependabot,
+        "breaker": breaker,
         "age_minutes": int((age or 0) // 60),
         "attempt": int(attempt) + 1,
         "summary": "%s #%d @ %s: %s." % (repo, f["pr"], head[:12], text),
@@ -403,6 +478,7 @@ def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None):
 def plan_pr(f, now, cfg, repo):
     """The one event to send for this PR, or None."""
     flags = dependabot_flags(f, now, cfg)
+    breakers = dict(tripped_breakers(f, cfg))
     for kind, age in classify(f, now, cfg):
         got = _gate(kind, f.get("ledger"), now, cfg)
         if got is None:
@@ -410,7 +486,7 @@ def plan_pr(f, now, cfg, repo):
         slot, attempt = got
         if slot.startswith("owner_unresponsive."):
             return slot, build_event(f, "owner_unresponsive", slot, 0, age, cfg, repo, flags)
-        return slot, build_event(f, kind, slot, attempt, age, cfg, repo, flags)
+        return slot, build_event(f, kind, slot, attempt, age, cfg, repo, flags, breakers.get(kind))
     return None
 
 
