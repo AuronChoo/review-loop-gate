@@ -133,17 +133,21 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 | `round_cap_new_head` | 已到上限又推了新 head、等着再审（sweep 不会再请 Codex） | escalate | 每个 head 一次 |
 | `over_round_cap` | Codex 审过的不同 commit 数超过上限 | escalate | 每个 head 一次 |
 | `approval_needed` | 同 `ready_unmerged`，但等级在 `approval_tiers` | escalate | 每个 head 一次 |
-| `dependabot_behind` | Dependabot PR 的 head 落后于 base 分支（compare API 的 `behind_by` > 0） | owner | 提醒 |
+| `dependabot_behind` | Dependabot PR 的 head 落后于 base 分支（compare API 的 `behind_by` > 0），且没有交给 coding agent（见下文 `ci_failed`／`conflicted`） | owner | 提醒 |
 | `dependabot_unresponsive` | 非 bot 用户留言 `@dependabot rebase`／`@dependabot recreate` 超过 `dependabot_response_hours`，之后既没有新 head 也没有 Dependabot 的回复 | owner | 提醒 |
 | `dependabot_stale` | Dependabot PR 创建超过 `dependabot_stale_days` 天 | owner | 提醒 |
+| `dependabot_ci_failed` | Dependabot PR 当前 head 的 CI 红（`ci` 为 `red`），距 head 推送超过 `ci_red_hours` | owner（不等 Dependabot，交给 coding agent 修复失败的 check；非 Dependabot 的推送之后 Dependabot 自动合并不再落地该 PR，之后按该 PR 正常的审查与合并规则收尾：重新确认最新 head 的审查结论和未解决的 P1，规则要求时由人决定） | 提醒 |
+| `dependabot_conflicted` | Dependabot PR 合不进 base（`mergeable` 为 `false`），距 head 推送超过 `conflict_hours` | owner（不等 Dependabot，交给 coding agent rebase 或解决冲突；非 Dependabot 的推送之后 Dependabot 自动合并不再落地该 PR，之后按该 PR 正常的审查与合并规则收尾：重新确认最新 head 的审查结论和未解决的 P1，规则要求时由人决定） | 提醒 |
 | `owner_unresponsive` | 某类提醒已发满 `max_reminders` 次，再过 `remind_every_hours` 仍没变化 | supervisor | 每个 head 每类一次 |
 
 - 审完但结论未知：Codex 审完了当前 head（PR review 或回执），但 head 上没有可用的状态标记（看不出发现是否已解决）时，sweep 不发任何收尾类事件（`ready_unmerged`、`approval_needed`、`round_cap_reached`），也不发 CI 类提醒；只有独立读到的未解决 P1 仍按 P1 规则处理。
-- Dependabot 标记：只看作者通过 `dependabot[bot]`／`Bot` 精确校验的 open PR，三种情况互相独立（一个 PR 可同时有多种）：
+- Dependabot 标记：只看作者通过 `dependabot[bot]`／`Bot` 精确校验的 open PR，五种情况互相独立（一个 PR 可同时有多种）：
   - `behind`：`GET /repos/{repo}/compare/{base_ref}...{head_sha}` 的 `behind_by` > 0。只对 Dependabot PR 读取；读不到按「未知」处理，不算落后。
   - `rebase_unanswered`：非 bot 用户的 PR 留言里有 `@dependabot rebase` 或 `@dependabot recreate`（不分大小写，作为命令），超过 `dependabot_response_hours` 后，head 推送时间仍不晚于该留言，且 Dependabot 之后没有留言。draft 的 Dependabot PR 同样读取 head 推送时间，所以之后的新 commit（即使 Dependabot 没有留言）也算已回应；其他 draft PR 照旧不读 commit 列表。
   - `stale_30d`：PR 创建超过 `dependabot_stale_days` 天。
-  三类事件排在所有原有候选之后：同一 PR 有更高优先级的事件时仍由它占用本次唯一的名额；提醒、间隔和 `owner_unresponsive` 规则与其他提醒相同。Dependabot PR 不需要人工批准，这三类事件都只发给 owner。事件里新增字段 `dependabot`：Dependabot PR 为 `{"behind": true|false|null, "rebase_unanswered": bool, "stale_30d": bool}`，其他 PR 为 `null`。
+  - `ci_failed`：当前 head 的 CI 为 `red`（已完成且失败的 check）。`pending`、`unknown`、`none` 都不算。
+  - `conflicted`：PR 的 `mergeable` 为 `false`。GitHub 还没算出结果（`null`）不算。
+  `dependabot_behind`／`dependabot_unresponsive`／`dependabot_stale` 排在所有原有候选之后：同一 PR 有更高优先级的事件时仍由它占用本次唯一的名额。`dependabot_ci_failed`／`dependabot_conflicted`（`ci_failed`／`conflicted` 持续到距 head 推送超过 `ci_red_hours`／`conflict_hours`；读不到推送时间不发）排在所有 owner 候选之前（`round_cap_p1`、`over_round_cap` 等 escalate 候选仍排在它们前面，免得新 head 推上来后人漏看）：Dependabot 自己不会修，否则 `codex_request`／`codex_unresponsive` 等会长期占着名额；只要 Dependabot PR 处于 `ci_failed`／`conflicted`（即使还在宽限期内、或读不到推送时间），就不发同一情况的 `ci_red_stale`／`merge_conflict`，不会再有第二条提醒链。coding agent 推到 PR 后 PR 里有非 Dependabot 的 commit，`dependabot-merge` 会报 `foreign_commits`、不再自动合并，之后按该 PR 正常的审查与合并规则收尾（重新确认最新 head 的审查结论和未解决的 P1，规则要求时由人决定），不绕过 P1／轮数上限等规则。Codex 审完当前 head 但结论未知（见上条）且没有未解决的 P1 时，同样不发这两类；Codex 还没审当前 head 时照常发。draft 的 Dependabot PR 不发这两类（draft 由 `draft_idle` 处理，也不读取其审查情况），其余三类照常。Dependabot PR 处于 `ci_failed` 或 `conflicted` 时不发 `dependabot_behind`（不和「交给 coding agent 修复」冲突，包括 `dependabot_ci_failed` 提醒间隔内；`behind` 计数不变）；但 draft 或审完但结论未知时这两类不适用，`dependabot_behind` 照常发。非 Dependabot PR 的行为不变。提醒、间隔和 `owner_unresponsive` 规则与其他提醒相同。Dependabot PR 不需要人工批准，这五类事件都只发给 owner。事件里新增字段 `dependabot`：Dependabot PR 为 `{"behind": true|false|null, "rebase_unanswered": bool, "stale_30d": bool, "ci_failed": bool, "conflicted": bool}`，其他 PR 为 `null`。
 - Dependabot 计数：每次 sweep-plan 按本次读取到的全部 open PR（不只是有事件的 PR）计数，固定在 stdout 与 step summary 各输出一行 `dependabot: open=N behind=B unresponsive=U stale_30d=S`（为 0 也输出；`behind` 只计确认落后的），plan JSON 里有同样计数的 `dependabot` 对象。
 - 提醒：同一 head 同一类最多 `max_reminders` 次，间隔至少 `remind_every_hours`；之后只给 `supervisor` 发一次 `owner_unresponsive`（未设 `supervisor` 就不发）。只有 `escalate` 的四类会请人决定。
 - 轮数：Codex 审完的不同 commit 数（Codex 的 PR review、`Reviewed commit` 回执、已完成的状态标记；短 SHA 按前缀合并）。上限 L0=1、L1=2、L2=3、L3=3。等级：PR 标签 `risk:Lx` 决定基准（可以调低），没有标签时用 `default_tier`；PR 正文的 `risk_tier: Lx` 只能调高；改动 `.github/workflows/` 一律 L3。未解决的 P1：Codex 开的、还没 resolve 的 P1 review thread（任何一轮都算，经 GraphQL 分页读取，最多 10 页、每页 100 个），加上当前 head 上 Codex review 正文里的 P1 标记。只要存在未解决的 P1，不论 Codex 状态标记怎么写（甚至没有标记），都按「有未解决发现」处理：没到上限发 `findings_unaddressed`，到上限发 `round_cap_p1`，绝不发 `ready_unmerged` 或 `approval_needed`。任何一页读不到、页数用尽或分页信息不完整时，不使用部分计数，改为 Codex 所有轮次的行内 P1 都算（宁可升级，不让 owner 直接收尾）。只认 Codex 自己写的内容。
