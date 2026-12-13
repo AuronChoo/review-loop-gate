@@ -294,8 +294,9 @@ class FakeGitHub(object):
         return [l["name"] for l in self.routes["/repos/%s/pulls/%d" % (REPO, n)]["labels"]]
 
     def __call__(self, method, url, headers, body=None):
-        assert url.startswith("https://api.github.com"), url
-        path = url[len("https://api.github.com"):]
+        parts = urllib.parse.urlsplit(url)
+        assert (parts.scheme, parts.netloc) == ("https", "api.github.com"), url
+        path = parts.path + ("?" + parts.query if parts.query else "")
         self.calls.append((method, path))
         base = path.split("&")[0] if "state=open" in path else path.split("?")[0]
         if (method, base) in self.fail:
