@@ -1,0 +1,83 @@
+{
+  "schema": "review-loop-path-rules.v1",
+  "about": "Path rules of the review loop. One place: risk_paths.py reads this file, the auto-merge job and the sweep both classify PRs with it. A rule with tier L3 makes every PR that touches one of its paths L3 (needs human approval, never auto-merged); tier null only adds labels. infra true adds the infra label. Pattern syntax is in README.md (Path rules). Callers extend these rules with the l3_paths / infra_paths inputs; they cannot remove one.",
+  "rules": [
+    {
+      "id": "workflows",
+      "tier": "L3",
+      "infra": true,
+      "why": "CI and automation definitions",
+      "paths": [".github/workflows/", ".github/actions/"]
+    },
+    {
+      "id": "review_gate_rules",
+      "tier": "L3",
+      "infra": true,
+      "why": "review-loop gate code, its rules and review ownership",
+      "paths": ["ops/review-loop-gate/", ".github/review-loop*", ".github/labeler.yml", ".github/labeler.yaml", "CODEOWNERS"]
+    },
+    {
+      "id": "db_migration",
+      "tier": "L3",
+      "infra": false,
+      "why": "database migrations are not reversible",
+      "paths": ["**/migrations/", "**/migration/", "**/db/migrate/", "**/alembic/", "**/flyway/", "**/liquibase/"]
+    },
+    {
+      "id": "public_api_contract",
+      "tier": "L3",
+      "infra": false,
+      "why": "public API contracts",
+      "paths": ["openapi*.yaml", "openapi*.yml", "openapi*.json", "swagger*.yaml", "swagger*.yml", "swagger*.json", "*.proto", "*.graphql", "*.graphqls", "**/public-api/", "**/public_api/", "**/api/public/"]
+    },
+    {
+      "id": "auth_contract",
+      "tier": "L3",
+      "infra": false,
+      "why": "authentication and authorization contracts",
+      "paths": ["**/auth/", "**/authn/", "**/authz/", "**/oauth/", "**/oidc/", "**/sso/"]
+    },
+    {
+      "id": "prod_deploy",
+      "tier": "L3",
+      "infra": true,
+      "why": "production deployment",
+      "paths": ["**/deploy/", "**/deployment/", "**/deployments/", "**/prod/", "**/production/", "**/helm/", "**/k8s/", "**/kubernetes/", "wrangler.toml", "app.yaml", "cloudbuild*.yaml", "cloudbuild*.yml", "fly.toml", "vercel.json", "netlify.toml"]
+    },
+    {
+      "id": "cloud_iac",
+      "tier": "L3",
+      "infra": true,
+      "why": "infrastructure as code and cloud IAM",
+      "paths": ["**/terraform/", "*.tf", "*.tfvars", "*.tf.json", ".terraform.lock.hcl", "terragrunt.hcl", "**/iam/"]
+    },
+    {
+      "id": "secrets",
+      "tier": "L3",
+      "infra": true,
+      "why": "secret material and secret configuration",
+      "paths": [".env", ".env.*", "**/secrets/", "**/.secrets/", "*.pem", "*.key", "*.p12", ".sops.yaml"]
+    },
+    {
+      "id": "billing",
+      "tier": "L3",
+      "infra": true,
+      "why": "billing and budgets",
+      "paths": ["**/billing/", "**/budget/", "**/budgets/"]
+    },
+    {
+      "id": "hardware_flash",
+      "tier": "L3",
+      "infra": false,
+      "why": "firmware and device flashing",
+      "paths": ["**/firmware/", "**/flash/", "platformio.ini", "sdkconfig", "sdkconfig.*", "partitions*.csv"]
+    },
+    {
+      "id": "infra",
+      "tier": null,
+      "infra": true,
+      "why": "build, container and repository configuration",
+      "paths": [".github/", "ops/", "infra/", ".devcontainer/", "**/docker/", "Dockerfile", "Dockerfile.*", "*.Dockerfile", "docker-compose*.yml", "docker-compose*.yaml", "compose.yml", "compose.yaml"]
+    }
+  ]
+}

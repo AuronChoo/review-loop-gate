@@ -12,6 +12,7 @@
 | 架构泄露 | 公开内容只有 workflow 骨架、签名方案和 gate 入口路径约定；判断逻辑、接收端、组织与成员名称不在本 repo。 |
 | sweep 成环或刷屏 | sweep 只读 PR、只写 commit status（不触发 workflow），从不留言或重触发 Codex／CI；每个 head 每类事件有次数上限，`escalate` 与 `codex_request` 每个 head 一次；每次运行最多 `max_events` 个。 |
 | PR 内容伪造 sweep 输入 | Codex 状态标记、回执与 P1 只认 `chatgpt-codex-connector[bot]` 写的内容；其他人能影响的只有「最近一次 `@codex review` 的时间」（只会推迟 `codex_request`）；等级只能用标签调低（加标签需要 repo 写权限），正文只能调高，改动 `.github/workflows/` 的 PR 一律 L3。 |
+| 自动合并放过高风险改动 | 只有不是 L3 的 PR 会被合并；L3 由路径规则（`path_rules.json` 加调用方 `l3_paths`，按新旧路径、不分大小写）、`risk:L3` 标签或 `risk_tier: L3` 决定，标签调不低路径 L3；合并判断不读本 job 写的标签，手工加 `auto-merge` 无效，审批标签与 hold 标签只会挡住合并。另需 CI 绿、Codex 审完当前 head、P1 为 0、无未勾选任务项；合并钉住评估时的 head SHA。 |
 | 供应链：所有者账号被盗 | 已钉住的 SHA 不变，攻击者无法改动现有调用方实际运行的模板；但可诱导调用方升级到恶意 SHA。缓解：账号开启 2FA／passkey，升级必须审 diff。 |
 
 ## 必要条件
@@ -31,6 +32,7 @@
 - 未解决的 P1 以独立收集的计数为准，不依赖 Codex 状态标记；review thread 分页读不完整时按保守口径（所有轮次的行内 P1）计数。
 - sweep 的提醒在 owner 与 supervisor 都不处理时会停在上限，不再发送；之后只有 head 变化才会重新开始。
 - sweep 依赖 GitHub 的定时触发，可能延迟；repo 长期无活动时 GitHub 会停用定时 workflow。
+- 自动合并的 `contents: write`、`pull-requests: write`、`issues: write` 让 job 能合并 PR、改标签、建标签和留言；只在调用方 repo 内，且没有 secret。路径规则是启发式的：没有列出的高风险目录需要调用方在 `l3_paths` 里加上，否则按一般 PR 处理。
 - `actions: read` 让 job 能读调用方 repo 的 workflow 列表与运行记录（只读）。
 
 ## 报告问题

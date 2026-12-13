@@ -1,0 +1,31 @@
+# Copy to .github/workflows/auto-merge.yml in the caller repository and replace every <...>.
+# Pin both SHAs to the same reviewed commit of the template repository.
+# Keep the workflow name "Auto Merge": it is in the default own_workflows list, so this workflow is
+# never counted as CI. Private red lines (paths that only this repository has) go in l3_paths.
+name: Auto Merge
+on:
+  pull_request: {types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]}
+  issue_comment: {types: [created, edited]}
+  workflow_run: {workflows: ["<CI_WORKFLOW_NAME>"], types: [completed]}
+  schedule:
+    - cron: "47 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Evaluate only
+        type: boolean
+        default: false
+permissions: {}
+jobs:
+  auto-merge:
+    if: ${{ github.event_name != 'issue_comment' || (github.event.issue.pull_request && github.event.comment.user.login == 'chatgpt-codex-connector[bot]') }}
+    uses: <GATE_REPOSITORY>/.github/workflows/review-loop-auto-merge.yml@<GATE_SHA_40_HEX>
+    permissions: {actions: read, checks: read, contents: write, issues: write, pull-requests: write, statuses: read}
+    with:
+      gate_repository: <GATE_REPOSITORY>
+      gate_ref: <GATE_SHA_40_HEX>
+      default_tier: L2
+      l3_paths: "<EXTRA_L3_PATHS>"  # e.g. "services/payments/,tools/flasher/"; "" for none
+      approval_label: <APPROVAL_LABEL>  # e.g. needs-approval
+      pr_number: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '') }}
+      dry_run: ${{ inputs.dry_run == true }}

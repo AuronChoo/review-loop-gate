@@ -1,0 +1,177 @@
+name: Review Loop Auto Merge
+
+# Labels every open pull request by its changed paths and merges the ordinary ones (L0/L1/L2) by
+# itself once CI is green, no Codex P1 is unresolved and the PR has no open decision item. An L3 PR
+# (workflows, gate rules, migrations, public API / auth contracts, deploy, IaC, secrets, billing,
+# firmware, the caller's l3_paths, or a risk:L3 label) gets the approval label and is never merged
+# here. Rules: ops/review-loop-gate/review_loop_gate/path_rules.json. Every merge pins the evaluated
+# head SHA and is followed by a summary comment on the PR. No secrets.
+
+on:
+  workflow_call:
+    inputs:
+      gate_repository:
+        description: owner/name of the repository that holds the gate code. The caller's github.token must be able to read it.
+        type: string
+        required: true
+      gate_ref:
+        description: Full commit SHA of gate_repository to run.
+        type: string
+        required: true
+      default_tier:
+        description: Risk tier of a PR with no risk label, no risk_tier line and no L3 path (L0..L3).
+        type: string
+        default: L2
+      l3_paths:
+        description: Extra L3 path patterns (comma or newline separated), added to the shipped rules. See README (Path rules).
+        type: string
+        default: ""
+      infra_paths:
+        description: Extra path patterns that add the infra label, added to the shipped rules.
+        type: string
+        default: ""
+      auto_merge_label:
+        description: Label for a PR that is not L3.
+        type: string
+        default: auto-merge
+      approval_label:
+        description: Label for an L3 PR. While it is on a PR, the PR is never auto-merged; only a human removes it.
+        type: string
+        default: needs-approval
+      infra_label:
+        description: Label for a PR that touches an infra path.
+        type: string
+        default: infra
+      hold_labels:
+        description: Comma-separated labels that hold a PR (an open decision). Empty means none.
+        type: string
+        default: do-not-merge,needs-decision,blocked,hold,wip
+      create_labels:
+        description: Create a missing label in the repository. Off, or when creation is refused, the label is skipped with a warning.
+        type: boolean
+        default: true
+      merge:
+        description: Merge ready PRs. Off means label only.
+        type: boolean
+        default: true
+      block_on:
+        description: p1 (only an unresolved Codex P1 blocks) or any (also any unresolved Codex finding).
+        type: string
+        default: p1
+      merge_method:
+        description: squash, merge or rebase.
+        type: string
+        default: squash
+      own_workflows:
+        description: Comma-separated workflow names of the review loop itself; never counted as CI.
+        type: string
+        default: Review Loop,Review Loop Sweep,Dependabot Merge,Auto Merge
+      pr_number:
+        description: Evaluate only this pull request number. Empty means every open PR (up to 50 per run).
+        type: string
+        default: ""
+      dry_run:
+        description: Evaluate only; write no label and merge nothing.
+        type: boolean
+        default: false
+      runs_on:
+        description: 'JSON value for the job''s runs-on, read with fromJSON. Default "ubuntu-24.04" (a GitHub-hosted runner). A self-hosted caller passes a JSON array of labels, e.g. ["self-hosted","linux"].'
+        type: string
+        default: '"ubuntu-24.04"'
+
+permissions: {}
+
+jobs:
+  review-loop-auto-merge:
+    name: review-loop-auto-merge
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: read
+    concurrency:
+      group: review-loop-auto-merge-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Fetch the pinned gate code
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_REPOSITORY: ${{ inputs.gate_repository }}
+          GATE_REF: ${{ inputs.gate_ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$GATE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "review-loop: gate_repository must be owner/name" >&2
+            exit 1
+          fi
+          if ! [[ "$GATE_REF" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "review-loop: gate_ref must be a full lowercase commit SHA" >&2
+            exit 1
+          fi
+
+          askpass="$RUNNER_TEMP/review-loop-askpass.sh"
+          cleanup() {
+            rm -f "$askpass"
+          }
+          trap cleanup EXIT
+          cat >"$askpass" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' x-access-token ;;
+            *Password*) printf '%s\n' "$GH_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod 700 "$askpass"
+
+          rm -rf gate
+          git init -q gate
+          git -C gate remote add origin "https://github.com/${GATE_REPOSITORY}.git"
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git -C gate -c credential.helper= fetch -q --depth=1 --no-tags --no-recurse-submodules origin "$GATE_REF"
+          unset GH_TOKEN
+          rm -f "$askpass"
+          git -C gate checkout -q --detach FETCH_HEAD
+          test "$(git -C gate rev-parse HEAD)" = "$GATE_REF"
+          if git -C gate config --local --get-regexp '(^credential\.|\.extraheader$)' >/dev/null; then
+            echo "credential material persisted in gate repository config" >&2
+            exit 1
+          fi
+
+      - name: Label PRs and merge the ready ones
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_LOOP_DEFAULT_TIER: ${{ inputs.default_tier }}
+          REVIEW_LOOP_L3_PATHS: ${{ inputs.l3_paths }}
+          REVIEW_LOOP_INFRA_PATHS: ${{ inputs.infra_paths }}
+          REVIEW_LOOP_AUTO_MERGE_LABEL: ${{ inputs.auto_merge_label }}
+          REVIEW_LOOP_APPROVAL_LABEL: ${{ inputs.approval_label }}
+          REVIEW_LOOP_INFRA_LABEL: ${{ inputs.infra_label }}
+          REVIEW_LOOP_HOLD_LABELS: ${{ inputs.hold_labels }}
+          REVIEW_LOOP_CREATE_LABELS: ${{ inputs.create_labels }}
+          REVIEW_LOOP_MERGE: ${{ inputs.merge }}
+          REVIEW_LOOP_BLOCK_ON: ${{ inputs.block_on }}
+          REVIEW_LOOP_MERGE_METHOD: ${{ inputs.merge_method }}
+          REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
+          REVIEW_LOOP_DRY_RUN: ${{ inputs.dry_run }}
+          REVIEW_LOOP_PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          args=(auto-merge)
+          if [ -n "$REVIEW_LOOP_PR_NUMBER" ]; then
+            if ! [[ "$REVIEW_LOOP_PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]]; then
+              echo "review-loop-auto-merge: pr_number must be a positive integer" >&2
+              exit 1
+            fi
+            args+=(--pr "$REVIEW_LOOP_PR_NUMBER")
+          fi
+          /usr/bin/python3 -I -S -B gate/ops/review-loop-gate/run_gate.py "${args[@]}"
