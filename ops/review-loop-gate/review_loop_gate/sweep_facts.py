@@ -400,4 +400,7 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None, read_fix_round
     facts["round_findings"] = round_findings(review_comments, facts["reviewed"], full)
     reads = read_fix_round and not dependabot
     facts["fix_round"] = fix_round(api_get, repo, commits, facts["reviewed"], head) if reads else None
+    facts["previous_files"] = [
+        f.get("previous_filename") for f in files if isinstance(f, dict) and isinstance(f.get("previous_filename"), str)
+    ]
     return facts

@@ -21,7 +21,10 @@ jobs:
       owner: <OWNER_SLUG>
       cc: ""
       supervisor: <SUPERVISOR_SLUG>
-      approval_tiers: L2,L3
+      # With the auto-merge workflow (examples/auto-merge-caller.yml) only L3 waits for a human.
+      # Without it, keep L2,L3.
+      approval_tiers: L3
+      l3_paths: "<EXTRA_L3_PATHS>"  # the same value as in the auto-merge caller; "" for none
       dry_run: ${{ inputs.dry_run == true }}
     secrets:
       REVIEW_LOOP_WEBHOOK: ${{ secrets.REVIEW_LOOP_WEBHOOK }}

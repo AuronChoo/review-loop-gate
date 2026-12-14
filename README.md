@@ -18,6 +18,9 @@
 | `examples/sweep-caller.yml` | sweep 调用方示例（`schedule` + `workflow_dispatch`） |
 | `.github/workflows/review-loop-dependabot-merge.yml` | Dependabot PR 自动合并（仅 `workflow_call`，见下文） |
 | `examples/dependabot-merge-caller.yml` | 自动合并调用方示例 |
+| `.github/workflows/review-loop-auto-merge.yml` | 一般 PR（L0／L1／L2）按路径贴标与自动合并，L3 等人批准（仅 `workflow_call`，见下文） |
+| `examples/auto-merge-caller.yml` | 贴标与自动合并调用方示例 |
+| `ops/review-loop-gate/review_loop_gate/path_rules.json` | 路径规则（哪些路径算 L3、哪些贴 `infra`）的唯一数据源 |
 | `SECURITY.md` | 威胁模型、必要条件、剩余风险 |
 | `ops/review-loop-gate/` | gate 运行代码（`run_gate.py` 与 `review_loop_gate/`，只用 Python 标准库） |
 | `tests/` | 运行代码的单元测试，加 workflow 与示例的文本契约测试 |
@@ -137,9 +140,11 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 | `breaker_new_files` | 修复轮新增的计入文件数超过 `max_new_files_per_round` | escalate | 每个 head 一次 |
 | `breaker_non_convergence` | 最近 `nonconverging_rounds` 轮的 Codex 发现数没有下降（见下） | escalate | 每个 head 一次 |
 | `approval_needed` | 同 `ready_unmerged`，但等级在 `approval_tiers` | escalate | 每个 head 一次 |
-| `dependabot_behind` | Dependabot PR 的 head 落后于 base 分支（compare API 的 `behind_by` > 0） | owner | 提醒 |
+| `dependabot_behind` | Dependabot PR 的 head 落后于 base 分支（compare API 的 `behind_by` > 0），且没有交给 coding agent（见下文 `ci_failed`／`conflicted`） | owner | 提醒 |
 | `dependabot_unresponsive` | 非 bot 用户留言 `@dependabot rebase`／`@dependabot recreate` 超过 `dependabot_response_hours`，之后既没有新 head 也没有 Dependabot 的回复 | owner | 提醒 |
 | `dependabot_stale` | Dependabot PR 创建超过 `dependabot_stale_days` 天 | owner | 提醒 |
+| `dependabot_ci_failed` | Dependabot PR 当前 head 的 CI 红（`ci` 为 `red`），距 head 推送超过 `ci_red_hours` | owner（不等 Dependabot，交给 coding agent 修复失败的 check；非 Dependabot 的推送之后 Dependabot 自动合并不再落地该 PR，之后按该 PR 正常的审查与合并规则收尾：重新确认最新 head 的审查结论和未解决的 P1，规则要求时由人决定） | 提醒 |
+| `dependabot_conflicted` | Dependabot PR 合不进 base（`mergeable` 为 `false`），距 head 推送超过 `conflict_hours` | owner（不等 Dependabot，交给 coding agent rebase 或解决冲突；非 Dependabot 的推送之后 Dependabot 自动合并不再落地该 PR，之后按该 PR 正常的审查与合并规则收尾：重新确认最新 head 的审查结论和未解决的 P1，规则要求时由人决定） | 提醒 |
 | `owner_unresponsive` | 某类提醒已发满 `max_reminders` 次，再过 `remind_every_hours` 仍没变化 | supervisor | 每个 head 每类一次 |
 
 - 审完但结论未知：Codex 审完了当前 head（PR review 或回执），但 head 上没有可用的状态标记（看不出发现是否已解决）时，sweep 不发任何收尾类事件（`ready_unmerged`、`approval_needed`、`round_cap_reached`），也不发 CI 类提醒；只有独立读到的未解决 P1 仍按 P1 规则处理。
@@ -148,20 +153,22 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
   - 修复轮：从最后一个 Codex 审过的 PR commit 到还没审过的当前 head，读 `GET /repos/{repo}/compare/{base}...{head}`。只有 `max_fix_round_lines` 或 `max_new_files_per_round` 打开时才读，Dependabot PR 不读。当前 head 已审过、之前没有审过的 PR commit、两者之间有 merge commit，或读取失败时不计量，也不发事件；读取失败不计入 `read_errors`。compare API 最多列 300 个文件，所以很大的一轮按下限计量。
   - 不收敛：Codex 的发现是 Codex 写的顶层行内 review comment（回复不算），按 `original_commit_id` 归到 Codex 审过的 PR commit，一个 commit 一轮。最近 N 轮（N = `nonconverging_rounds`）的发现数逐轮不降，且最后一轮不是 0 时触发。审过的 commit 已不在 PR 里（例如 force push 之后），或某条 Codex 发现对不上任何一轮时，不判断。
   - Dependabot PR 与 draft PR 永远不触发。触发后排在轮数上限三类之后，并取代这个 head 上所有发给 owner 的事件，它自己那一次发过之后也一样；`approval_needed` 与轮数上限三类照旧。发过之后以 head 上的 commit status `review-loop/sweep-breaker_*` 为准。即使计量后来不再超过阈值，这个 head 也不再发 owner 事件（含 `draft_idle` 与 `owner_unresponsive`）。例如 Codex 审完了这个 head，修复轮不再计量。推了新 head 才重新开始。把某个断路器的阈值设回 `0`，它的这条记录也不再起作用。事件新增字段 `breaker`：`{"name": 阈值名, "value": 实测值, "threshold": 阈值}`，其他事件为 `null`；`summary` 末尾也写上这三个值。
-- Dependabot 标记：只看作者通过 `dependabot[bot]`／`Bot` 精确校验的 open PR，三种情况互相独立（一个 PR 可同时有多种）：
+- Dependabot 标记：只看作者通过 `dependabot[bot]`／`Bot` 精确校验的 open PR，五种情况互相独立（一个 PR 可同时有多种）：
   - `behind`：`GET /repos/{repo}/compare/{base_ref}...{head_sha}` 的 `behind_by` > 0。只对 Dependabot PR 读取；读不到按「未知」处理，不算落后。
   - `rebase_unanswered`：非 bot 用户的 PR 留言里有 `@dependabot rebase` 或 `@dependabot recreate`（不分大小写，作为命令），超过 `dependabot_response_hours` 后，head 推送时间仍不晚于该留言，且 Dependabot 之后没有留言。draft 的 Dependabot PR 同样读取 head 推送时间，所以之后的新 commit（即使 Dependabot 没有留言）也算已回应；其他 draft PR 照旧不读 commit 列表。
   - `stale_30d`：PR 创建超过 `dependabot_stale_days` 天。
-  三类事件排在所有原有候选之后：同一 PR 有更高优先级的事件时仍由它占用本次唯一的名额；提醒、间隔和 `owner_unresponsive` 规则与其他提醒相同。Dependabot PR 不需要人工批准，这三类事件都只发给 owner。事件里新增字段 `dependabot`：Dependabot PR 为 `{"behind": true|false|null, "rebase_unanswered": bool, "stale_30d": bool}`，其他 PR 为 `null`。
+  - `ci_failed`：当前 head 的 CI 为 `red`（已完成且失败的 check）。`pending`、`unknown`、`none` 都不算。
+  - `conflicted`：PR 的 `mergeable` 为 `false`。GitHub 还没算出结果（`null`）不算。
+  `dependabot_behind`／`dependabot_unresponsive`／`dependabot_stale` 排在所有原有候选之后：同一 PR 有更高优先级的事件时仍由它占用本次唯一的名额。`dependabot_ci_failed`／`dependabot_conflicted`（`ci_failed`／`conflicted` 持续到距 head 推送超过 `ci_red_hours`／`conflict_hours`；读不到推送时间不发）排在所有 owner 候选之前（`round_cap_p1`、`over_round_cap` 等 escalate 候选仍排在它们前面，免得新 head 推上来后人漏看）：Dependabot 自己不会修，否则 `codex_request`／`codex_unresponsive` 等会长期占着名额；只要 Dependabot PR 处于 `ci_failed`／`conflicted`（即使还在宽限期内、或读不到推送时间），就不发同一情况的 `ci_red_stale`／`merge_conflict`，不会再有第二条提醒链。coding agent 推到 PR 后 PR 里有非 Dependabot 的 commit，`dependabot-merge` 会报 `foreign_commits`、不再自动合并，之后按该 PR 正常的审查与合并规则收尾（重新确认最新 head 的审查结论和未解决的 P1，规则要求时由人决定），不绕过 P1／轮数上限等规则。Codex 审完当前 head 但结论未知（见上条）且没有未解决的 P1 时，同样不发这两类；Codex 还没审当前 head 时照常发。draft 的 Dependabot PR 不发这两类（draft 由 `draft_idle` 处理，也不读取其审查情况），其余三类照常。Dependabot PR 处于 `ci_failed` 或 `conflicted` 时不发 `dependabot_behind`（不和「交给 coding agent 修复」冲突，包括 `dependabot_ci_failed` 提醒间隔内；`behind` 计数不变）；但 draft 或审完但结论未知时这两类不适用，`dependabot_behind` 照常发。非 Dependabot PR 的行为不变。提醒、间隔和 `owner_unresponsive` 规则与其他提醒相同。Dependabot PR 不需要人工批准，这五类事件都只发给 owner。事件里新增字段 `dependabot`：Dependabot PR 为 `{"behind": true|false|null, "rebase_unanswered": bool, "stale_30d": bool, "ci_failed": bool, "conflicted": bool}`，其他 PR 为 `null`。
 - Dependabot 计数：每次 sweep-plan 按本次读取到的全部 open PR（不只是有事件的 PR）计数，固定在 stdout 与 step summary 各输出一行 `dependabot: open=N behind=B unresponsive=U stale_30d=S`（为 0 也输出；`behind` 只计确认落后的），plan JSON 里有同样计数的 `dependabot` 对象。
 - 提醒：同一 head 同一类最多 `max_reminders` 次，间隔至少 `remind_every_hours`；之后只给 `supervisor` 发一次 `owner_unresponsive`（未设 `supervisor` 就不发）。只有 `escalate` 的八类（轮数上限三类、`approval_needed`、四个断路器）会请人决定。
-- 轮数：Codex 审完的不同 commit 数（Codex 的 PR review、`Reviewed commit` 回执、已完成的状态标记；短 SHA 按前缀合并）。上限 L0=1、L1=2、L2=3、L3=3。等级：PR 标签 `risk:Lx` 决定基准（可以调低），没有标签时用 `default_tier`；PR 正文的 `risk_tier: Lx` 只能调高；改动 `.github/workflows/` 一律 L3。未解决的 P1：Codex 开的、还没 resolve 的 P1 review thread（任何一轮都算，经 GraphQL 分页读取，最多 10 页、每页 100 个），加上当前 head 上 Codex review 正文里的 P1 标记。只要存在未解决的 P1，不论 Codex 状态标记怎么写（甚至没有标记），都按「有未解决发现」处理：没到上限发 `findings_unaddressed`，到上限发 `round_cap_p1`，绝不发 `ready_unmerged` 或 `approval_needed`。任何一页读不到、页数用尽或分页信息不完整时，不使用部分计数，改为 Codex 所有轮次的行内 P1 都算（宁可升级，不让 owner 直接收尾）。只认 Codex 自己写的内容。
+- 轮数：Codex 审完的不同 commit 数（Codex 的 PR review、`Reviewed commit` 回执、已完成的状态标记；短 SHA 按前缀合并）。上限 L0=1、L1=2、L2=3、L3=3。等级：PR 标签 `risk:Lx` 决定基准（可以调低），没有标签时用 `default_tier`；PR 正文的 `risk_tier: Lx` 只能调高；改动（含重命名前的旧路径）命中任一 L3 路径规则（见下文「路径规则」，含调用方的 `l3_paths`）一律 L3，标签调不低。未解决的 P1：Codex 开的、还没 resolve 的 P1 review thread（任何一轮都算，经 GraphQL 分页读取，最多 10 页、每页 100 个），加上当前 head 上 Codex review 正文里的 P1 标记。只要存在未解决的 P1，不论 Codex 状态标记怎么写（甚至没有标记），都按「有未解决发现」处理：没到上限发 `findings_unaddressed`，到上限发 `round_cap_p1`，绝不发 `ready_unmerged` 或 `approval_needed`。任何一页读不到、页数用尽或分页信息不完整时，不使用部分计数，改为 Codex 所有轮次的行内 P1 都算（宁可升级，不让 owner 直接收尾）。只认 Codex 自己写的内容。
 - 去重与上限：每发出一个事件（POST 2xx 之后）在 PR head 写一个 commit status，context 为 `review-loop/sweep-<slot>`，description 为 `event_id`。新 head 从零开始。`event_id` 由 repo、PR、head、slot、第几次决定，两个并发运行算出同一个 id，接收端去重。gate 的 CI 判断忽略 `review-loop/` 开头的 status。
 - 不会成环：sweep 只读 PR、只写 commit status；commit status 不会触发调用方的 workflow；sweep 自己从不留言、不重新触发 Codex 或 CI。
 - 阈值（`thresholds` 输入，`key=整数` 逗号分隔，越界即失败）：`codex_wait_minutes=45`、`findings_hours=3`、`ci_red_hours=3`、`ci_stuck_hours=6`、`conflict_hours=6`、`ready_hours=4`、`draft_hours=48`、`remind_every_hours=12`、`max_reminders=2`、`max_events=20`（每次运行最多发几个，其余下次）、`dependabot_response_hours=6`（1–168）、`dependabot_stale_days=30`（1–365）、`max_total_lines=0`（1–99999）、`max_fix_round_lines=0`（1–99999）、`max_new_files_per_round=0`（1–200）、`nonconverging_rounds=0`（2–10）。这四个断路器阈值也接受 `0`，即关闭。讨论过的取值（`max_total_lines=600`、`max_fix_round_lines=150`、`max_new_files_per_round=3`、`nonconverging_rounds=2`）不是默认值；要用的 repo 自己在 `thresholds` 里设。
 - open PR 超过 50 个时按创建顺序分成每组 50 个的窗口，本次处理第 `(当前 Unix 秒 // 3600) % 窗口数` 组，`dropped_prs` 只计本组以外的 PR。每小时运行一次时，连续「窗口数」个小时内每个 open PR 都会被处理一次；运行间隔与窗口数有公因数（例如每 2 小时运行、2 个窗口）时有的窗口轮不到，所以 open PR 超过 50 个的 repo 应每小时运行。
 - 权限与 gate 相同，唯一写权限是 `statuses: write`。Plan 一步不拿任何 webhook secret；Deliver 一步投递前再读一次 PR，head 变了或 PR 关了就不发。单个 PR 读取或投递出错只记一笔，不影响其他 PR（job 最后标红）。「head 推上来的时间」取 commit 的 committer 时间与该 head 第一个 check run 开始时间中较晚者（rebase 或 cherry-pick 会保留旧的 committer 时间）。
-- `own_workflows` 默认 `Review Loop,Review Loop Sweep,Dependabot Merge`：gate、sweep 与 Dependabot 合并三个 workflow 都不算 CI。gate 与 sweep 的默认值同步改成这三个名字；只升其中一个的调用方，在没有其他 CI 的 repo 上会一直是 `ci_pending`，所以两者要一起升。
+- `own_workflows` 默认 `Review Loop,Review Loop Sweep,Dependabot Merge,Auto Merge`：gate、sweep、Dependabot 合并与自动合并四个 workflow 都不算 CI。四个可复用 workflow 的默认值相同；只升其中一个的调用方，在没有其他 CI 的 repo 上会一直是 `ci_pending`，所以要一起升。
 - 本地试跑：`GITHUB_REPOSITORY=<owner/name> GH_TOKEN=<只读 token> REVIEW_LOOP_OWNER=<OWNER_SLUG> python3 run_gate.py sweep-plan --out plan.json`，只读，不发任何东西。
 
 ## Dependabot 自动合并
@@ -180,6 +187,89 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - 权限：`actions: read`、`checks: read`、`contents: write`、`issues: read`、`pull-requests: write`、`statuses: read`；不需要任何 secret。branch protection 的必需审阅或必需检查仍然有效，不满足时 GitHub 拒绝合并（`merge_failed:405`）。
 
 接入：复制 `examples/dependabot-merge-caller.yml` 到调用方 repo 的 `.github/workflows/dependabot-merge.yml`，按完整 SHA 钉住 `uses:` 与 `gate_ref`，把 `<CI_WORKFLOW_NAME>` 换成调用方的 CI workflow 名。触发：Codex 留言（`issue_comment`，job 的 `if` 只放行 `chatgpt-codex-connector[bot]` 在 PR 上的留言）、CI 完成（`workflow_run`）、每 2 小时的 `schedule`、手动 `workflow_dispatch`（可勾选 `dry_run`，只评估不合并）。`pr_number` 为空时检查所有 open 的 Dependabot PR（最多 50 个）。workflow 名保持 `Dependabot Merge`（在 `own_workflows` 默认值里）。gate 与 sweep 的 `own_workflows` 默认值不含这个名字：在没有其他 CI 的 repo 上加入本 workflow 后，要把 `Dependabot Merge` 也加进 gate 与 sweep 的 `own_workflows`，否则它们会把它当成尚未开始的 CI（`ci_pending`）。
+
+## L2／L3 自动合并与按路径贴标
+
+可复用 workflow `review-loop-auto-merge.yml`（子命令 `run_gate.py auto-merge`）对每个 open PR 做两件事：按改动路径贴标，并把**不是 L3** 的一般 PR 在条件满足时自动合并。L3 一律等人批准，本 job 从不合并 L3。
+
+### 分级
+
+等级与 sweep 用同一套规则（`sweep.tier_of`）：`risk:Lx` 标签定基准（可调低），没有标签用 `default_tier`（默认 L2）；正文 `risk_tier: Lx` 只能调高；改动命中任一 L3 路径规则一律 L3。
+
+| 等级 | 例子 | 处理 |
+|---|---|---|
+| L0／L1／L2（一般） | 文档、测试、一般跨模块功能、重构、dev 脚本、业务代码 | 贴 `auto-merge`；条件满足时自动合并，合并后在 PR 上发摘要 |
+| L3 | `.github/workflows/`、gate 规则、DB migration、公开 API／认证契约、生产部署、Terraform／IAM、密钥、费用、固件烧录，以及调用方 `l3_paths` | 贴审批标签（`approval_label`）；从不自动合并 |
+
+混合 PR（同时改一般文件与 L3 路径）按 L3 处理。Dependabot PR 仍由 `review-loop-dependabot-merge.yml` 按它自己的规则合并（作者与 commit 来源校验）；本 job 只给它贴标，不合并（`skip:dependabot_pr`）。
+
+### 自动合并条件
+
+以下全部成立才合并，否则记 `skip:<原因>`（每个 PR 一行，`reasons` 全部列出，第一个写进结果）：
+
+- PR open、不是 fork、不是 draft、head 是完整 SHA、base 是默认分支、`mergeable` 为 true。
+- 等级不是 L3（`tier_l3`）；PR 上没有审批标签（`approval_label`）；没有 `hold_labels` 中的标签（`hold_label`，默认 `do-not-merge,needs-decision,blocked,hold,wip`，不分大小写）。
+- **没有待决项**（`open_decision_items`）：PR 正文里没有未勾选的任务项（`- [ ]`、`* [ ]`、`1. [ ]`，HTML 注释与代码块里的不算）。要把待决事项挂在 PR 上，就写成未勾选的任务项或贴 hold 标签。
+- 恰好一条 Codex 状态标记，`completed` 且针对当前 head；Codex 审过的不同 commit 数不超过该等级的轮数上限（`over_round_cap`）。
+- **CI 绿**（`none`、`pending`、`unknown`、`red` 都不算；没有 CI 的 repo 永远不会自动合并）。
+- **未解决的 Codex P1 为 0**（读法与 sweep、dependabot-merge 相同；读不全时按保守口径）。`block_on: any` 时标记里 `has_unresolved_findings` 不是 false 也挡。
+
+合并调用 `PUT /repos/{repo}/pulls/{n}/merge`，带评估时的 head SHA 与 `merge_method`；head 变了 GitHub 会拒绝。合并成功后在 PR 上发一条以 `<!-- review-loop-auto-merge:v1 -->` 开头的**事后摘要**（等级、head、合并 commit、CI、P1 数、轮数、命中的路径规则），同样写进 job summary。注意：用 `github.token` 的合并不会触发 `push` workflow，也不会触发 gate 的 `merged` 通知（见上文限制），所以摘要由本 job 自己发。
+
+### 贴标
+
+| 标签（输入名，默认值） | 何时贴 | 何时摘 |
+|---|---|---|
+| `auto_merge_label`，`auto-merge` | 不是 L3，且 PR 上没有审批标签 | PR 变成 L3 或有了审批标签 |
+| `approval_label`，`needs-approval` | L3 | 从不：只能由人摘（摘掉后若仍是 L3，下次运行会贴回） |
+| `infra_label`，`infra` | 命中任一 `infra: true` 的规则 | 从不 |
+
+- 合并判断**只看分级，不看标签**：标签缺失、被人摘掉或手工加上 `auto-merge` 都不会让 L3 PR 被合并；手工加上审批标签则会挡住合并。
+- **标签不存在时**：先 `GET /repos/{repo}/labels/{name}`；404 且 `create_labels: true`（默认）时用固定颜色与说明创建；创建被拒（例如 token 没有权限）或 `create_labels: false` 时打印 `warning: label ... not applied`，跳过这一个标签，继续处理（不让 `POST /issues/{n}/labels` 隐式建标签）。选择「能建就建，不能建就警告继续」的原因：标签只是给人看的，合并判断不依赖它，所以缺标签不该让 gate 失败或挡住其他 PR；而自动创建让新接入的 repo 不需要人工预建标签。标签读写的任何错误都不会让 job 失败，只计入汇总行的 `label_warnings`。
+- 审批标签的名字是调用方输入（模板只用通用默认值）；要用特定的人名标签，在调用方填 `approval_label`。
+
+### 路径规则
+
+唯一数据源：`ops/review-loop-gate/review_loop_gate/path_rules.json`（`risk_paths.py` 读取，自动合并与 sweep 共用）。每条规则有 `id`、`tier`（`"L3"` 或 `null`：只贴标）、`infra`、`why` 和 `paths`。调用方用输入 `l3_paths`（auto-merge 与 sweep 都有，两边填同一个值）、`infra_paths`（只在 auto-merge）追加规则，逗号或换行分隔，最多 100 条；调用方只能加，不能删或放宽内置规则。私有的红线（只有某个 repo 才有的目录，如某个 bot 的核心代码或某种设备的烧录工具）写在调用方的 `l3_paths` 里，不进本模板。
+
+模式语法（路径是相对 repo 根、用 `/` 的路径，**不分大小写**，换个大小写绕不过规则）：
+
+- `*` 匹配一个路径段内的任意字符，`?` 一个字符，`**` 任意多层目录。
+- 不含 `/`（结尾的 `/` 除外）的模式在任意深度匹配文件名：`*.tf`、`Dockerfile`。
+- 以 `/` 结尾的模式匹配该目录下的一切：`.github/workflows/`；要任意深度用 `**/migrations/`。
+- 其他模式从 repo 根锚定：`.github/labeler.yml`。
+- `[`、`]`、`{`、`}`、`\`、`..`、开头的 `/`、控制字符以及能匹配一切的模式（`*`、`**`）被拒绝（配置错误，exit 2）。
+- 重命名的文件按新旧两个路径都算：把 migration 移出 `migrations/` 仍是 L3。
+
+| 规则 id | L3 | infra | 路径（摘要，完整见 JSON） |
+|---|---|---|---|
+| `workflows` | 是 | 是 | `.github/workflows/`、`.github/actions/` |
+| `review_gate_rules` | 是 | 是 | `ops/review-loop-gate/`、`.github/review-loop*`、`.github/labeler.yml`、`CODEOWNERS` |
+| `db_migration` | 是 | 否 | `**/migrations/`、`**/migration/`、`**/db/migrate/`、`**/alembic/`、`**/flyway/`、`**/liquibase/` |
+| `public_api_contract` | 是 | 否 | `openapi*`、`swagger*`、`*.proto`、`*.graphql`、`**/public-api/`、`**/api/public/` |
+| `auth_contract` | 是 | 否 | `**/auth/`、`**/authn/`、`**/authz/`、`**/oauth/`、`**/oidc/`、`**/sso/` |
+| `prod_deploy` | 是 | 是 | `**/deploy/`、`**/prod/`、`**/production/`、`**/helm/`、`**/k8s/`、`wrangler.toml`、`app.yaml`、`cloudbuild*` 等 |
+| `cloud_iac` | 是 | 是 | `**/terraform/`、`*.tf`、`*.tfvars`、`.terraform.lock.hcl`、`**/iam/` |
+| `secrets` | 是 | 是 | `.env`、`.env.*`、`**/secrets/`、`*.pem`、`*.key`、`.sops.yaml` |
+| `billing` | 是 | 是 | `**/billing/`、`**/budget/`、`**/budgets/` |
+| `hardware_flash` | 是 | 否 | `**/firmware/`、`**/flash/`、`platformio.ini`、`sdkconfig*`、`partitions*.csv` |
+| `infra` | 否 | 是 | `.github/`、`ops/`、`infra/`、`.devcontainer/`、Dockerfile 与 compose 文件 |
+
+规则偏保守：误判成 L3 的代价是等人批准，漏判的代价是自动合并高风险改动。
+
+### 接入
+
+复制 `examples/auto-merge-caller.yml` 到调用方 repo 的 `.github/workflows/auto-merge.yml`，按完整 SHA 钉住 `uses:` 与 `gate_ref`，填 `<CI_WORKFLOW_NAME>`、`l3_paths`、`approval_label`。workflow 名保持 `Auto Merge`（在 `own_workflows` 默认值里）。触发：PR 事件（含 `edited`、`labeled`、`unlabeled`，正文或标签变化立即重算）、Codex 留言、CI 完成、每小时的 `schedule`（`pr_number` 为空时按与 sweep 相同的窗口规则每次处理 50 个 open PR：窗口号是 `(当前 Unix 秒 // 3600) % 窗口数`，所以 open PR 超过 50 个的 repo 必须每小时运行，否则有的窗口永远轮不到）、手动 `workflow_dispatch`（`dry_run` 只评估，不写标签不合并）。`merge: false` 只贴标不合并，适合先观察。同时把 sweep 的 `approval_tiers` 改成 `L3`（L2 不再等人），并给 sweep 填同样的 `l3_paths`。
+
+权限：`actions: read`、`checks: read`、`contents: write`、`issues: write`（建标签、发摘要）、`pull-requests: write`、`statuses: read`；不需要任何 secret。branch protection 的必需审阅或检查仍然有效（GitHub 拒绝时记 `merge_failed:<状态码>`）；改了 workflow 文件的 PR，`github.token` 本来也合并不了。fork PR 上的 `pull_request` 运行只有只读 token，贴标会记警告；定时运行会补上。每行输出：`review-loop-auto-merge: pr=N head=<12 位> tier=Lx labels=+<加> -<摘> result=merged|skip:<原因>|merge_failed:<状态码>|dry_run_would_merge|label_only_would_merge|read_failed`。
+
+### 实测（验收）
+
+合并本 PR 并让调用方钉住新 SHA 后：
+
+1. 开一个只改 `src/` 或文档的一般 PR：几分钟内被贴上 `auto-merge`；Codex 审完、CI 绿、无 P1、无待决项后自动合并，PR 上出现事后摘要。
+2. 开一个改 `.github/workflows/` 或 `migrations/` 的 PR：被贴上审批标签（和 `infra`，若命中），job 输出 `result=skip:tier_l3`，不会合并，直到人批准并手动合并。
+3. 想先不合并时，用 `workflow_dispatch` 勾 `dry_run`，或调用方设 `merge: false`。
 
 ## 仓库设置
 

@@ -14,7 +14,7 @@ go there).
 import hashlib
 import re
 
-from . import model
+from . import model, risk_paths
 from .dependabot_merge import is_dependabot
 from .marker import FULL_SHA_RE, sha_eq
 
@@ -53,6 +53,8 @@ TYPES = {
     "dependabot_behind": (OWNER, REMIND),
     "dependabot_unresponsive": (OWNER, REMIND),
     "dependabot_stale": (OWNER, REMIND),
+    "dependabot_ci_failed": (OWNER, REMIND),
+    "dependabot_conflicted": (OWNER, REMIND),
     "owner_unresponsive": (SUPERVISOR, ONCE),
 }
 
@@ -77,6 +79,20 @@ SUMMARY = {
     "dependabot_behind": "Dependabot PR is behind its base branch; ask Dependabot to rebase it",
     "dependabot_unresponsive": "a rebase or recreate request to Dependabot got no new commit and no reply",
     "dependabot_stale": "Dependabot PR has been open longer than the stale limit; land it or close it",
+    "dependabot_ci_failed": (
+        "Dependabot PR has failing CI checks on the live head; do not wait for Dependabot, have a coding agent"
+        " check out the PR branch and fix the failing checks; after a non-Dependabot push the Dependabot"
+        " auto-merge no longer lands the PR, so landing follows the normal review and merge rules for the PR:"
+        " re-check the review result and unresolved P1 findings on the latest head, and a human decides"
+        " where the rules require it"
+    ),
+    "dependabot_conflicted": (
+        "Dependabot PR does not merge cleanly into its base; do not wait for Dependabot, have a coding agent"
+        " rebase the PR branch or resolve the conflict; after a non-Dependabot push the Dependabot"
+        " auto-merge no longer lands the PR, so landing follows the normal review and merge rules for the PR:"
+        " re-check the review result and unresolved P1 findings on the latest head, and a human decides"
+        " where the rules require it"
+    ),
     "owner_unresponsive": "the owner bot did not act on the last reminders",
 }
 
@@ -176,7 +192,9 @@ def parse_thresholds(value):
 
 
 class Config(object):
-    def __init__(self, owner, cc=(), supervisor="", approval_tiers="L2,L3", default_tier="L2", thresholds=""):
+    def __init__(
+        self, owner, cc=(), supervisor="", approval_tiers="L2,L3", default_tier="L2", thresholds="", l3_paths=""
+    ):
         cc = list(cc or ())
         if not _slug(owner) or not all(_slug(c) for c in cc):
             raise ConfigError("owner and cc must be slugs")
@@ -188,11 +206,18 @@ class Config(object):
         self.approval_tiers = parse_tiers(approval_tiers)
         self.default_tier = parse_tier(default_tier)
         self.t = parse_thresholds(thresholds)
+        try:
+            self.rules = risk_paths.ruleset(l3_paths)
+        except risk_paths.ConfigError as exc:
+            raise ConfigError(str(exc)) from None
 
 
-def tier_of(facts, default_tier):
+def tier_of(facts, default_tier, rules=None):
     """A 'risk:Lx' label sets the tier (lower included); a 'risk_tier: Lx' body line can only raise it;
-    any workflow file makes it L3. Without a label the caller's default_tier is the base."""
+    any file (or the previous name of a renamed file) that hits an L3 path rule (risk_paths,
+    path_rules.json: workflows, gate rules, migrations, public API / auth contracts, deploy, IaC,
+    secrets, billing, firmware, plus the caller's l3_paths) makes it L3. Without a label the caller's
+    default_tier is the base."""
     labels = []
     for name in facts.get("labels") or []:
         m = _LABEL_TIER_RE.match(name) if isinstance(name, str) else None
@@ -202,7 +227,7 @@ def tier_of(facts, default_tier):
     body = facts.get("body")
     if isinstance(body, str):
         tiers.extend(int(m.group(1)) for m in _BODY_TIER_RE.finditer(body))
-    if any(isinstance(f, str) and f.startswith(".github/workflows/") for f in facts.get("files") or []):
+    if risk_paths.classify(risk_paths.changed_paths(facts), rules)["l3"]:
         tiers.append(3)
     return max(tiers)
 
@@ -269,10 +294,13 @@ def fired_breakers(f, cfg):
 
 
 def dependabot_flags(f, now, cfg):
-    """{"behind": bool|None, "rebase_unanswered": bool, "stale_30d": bool} for an open Dependabot PR, else None.
+    """{"behind": bool|None, "rebase_unanswered": bool, "stale_30d": bool, "ci_failed": bool,
+    "conflicted": bool} for an open Dependabot PR, else None.
 
     behind is None when the compare API could not be read: unknown is never counted as behind. A rebase
-    or recreate request is answered by a later head push or a later Dependabot comment.
+    or recreate request is answered by a later head push or a later Dependabot comment. ci_failed is
+    only a red head CI and conflicted only mergeable False: pending, unknown or absent CI and an unknown
+    mergeable state (None) never count.
     """
     if f.get("pr_state") != "open" or not is_dependabot(f.get("author")):
         return None
@@ -286,7 +314,45 @@ def dependabot_flags(f, now, cfg):
     )
     created = f.get("created_at")
     stale = isinstance(created, (int, float)) and now - created > cfg.t["dependabot_stale_days"] * 86400
-    return {"behind": behind, "rebase_unanswered": unanswered, "stale_30d": stale}
+    return {
+        "behind": behind,
+        "rebase_unanswered": unanswered,
+        "stale_30d": stale,
+        "ci_failed": f.get("ci") == model.CI_RED,
+        "conflicted": f.get("mergeable") is False,
+    }
+
+
+# Generic review candidate that a Dependabot stuck candidate replaces for the same condition.
+_DEPENDABOT_REPLACES = {"dependabot_ci_failed": "ci_red_stale", "dependabot_conflicted": "merge_conflict"}
+
+
+def _dependabot_stuck_applies(f):
+    """Whether dependabot_ci_failed / dependabot_conflicted can be emitted for this PR at all: not for a
+    draft, and not while Codex finished the head with an unknown conclusion."""
+    return f.get("draft") is False and not _review_conclusion_unknown(f)
+
+
+def _dependabot_stuck_candidates(f, now, cfg):
+    """dependabot_ci_failed / dependabot_conflicted once the state has held ci_red_hours / conflict_hours
+    since the head was pushed (Dependabot may still push a new head before that). Without a known head
+    push time nothing is emitted.
+
+    Like the review path, nothing is emitted while Codex finished the head but its conclusion is unknown
+    (no usable marker, no open P1): a PR that Codex has not reviewed yet is still covered. Nothing is
+    emitted for a draft either: drafts are handled by draft_idle, and their review facts are not read."""
+    flags = dependabot_flags(f, now, cfg)
+    if flags is None or not _dependabot_stuck_applies(f):
+        return []
+    age = _age(now, f.get("head_pushed_at"))
+    if age is None:
+        return []
+    out = []
+    if flags["ci_failed"] and age >= cfg.t["ci_red_hours"] * 3600:
+        out.append(("dependabot_ci_failed", age))
+    if flags["conflicted"] and age >= cfg.t["conflict_hours"] * 3600:
+        out.append(("dependabot_conflicted", age))
+    return out
 
 
 def _dependabot_candidates(f, now, cfg):
@@ -294,7 +360,11 @@ def _dependabot_candidates(f, now, cfg):
     if flags is None:
         return []
     out = []
-    if flags["behind"] is True:
+    # A PR with red CI or a conflict is handed to a coding agent (dependabot_ci_failed /
+    # dependabot_conflicted); asking Dependabot to rebase the same branch would be a conflicting instruction.
+    # Where those events never apply (draft, conclusion unknown) the behind reminder is kept.
+    handed_off = (flags["ci_failed"] or flags["conflicted"]) and _dependabot_stuck_applies(f)
+    if flags["behind"] is True and not handed_off:
         out.append(("dependabot_behind", _age(now, f.get("head_pushed_at")) or 0))
     if flags["rebase_unanswered"]:
         asked = [r for r in f.get("rebase_requests") or [] if isinstance(r, (int, float))]
@@ -307,28 +377,73 @@ def _dependabot_candidates(f, now, cfg):
 def classify(f, now, cfg):
     """Candidate (type, age_seconds) pairs in priority order, before the ledger is applied.
 
-    Dependabot flags come after every review/CI/landing candidate, so they only get the slot when
-    nothing earlier is due. A tripped breaker follows the round-cap escalations and replaces every owner
-    candidate. A breaker that already fired on this head (fired_breakers) removes the owner candidates
-    too, even when it no longer trips, so the head gets no owner reminder once a breaker has fired.
+    A Dependabot PR with red CI or a merge conflict is stuck: Dependabot fixes neither by itself, and the
+    review candidates (codex_request, codex_unresponsive, ...) would hold the one slot for a day or more
+    without moving it. So dependabot_ci_failed / dependabot_conflicted come ahead of every owner-audience
+    review candidate (escalate-audience ones such as round_cap_p1 stay first), and the generic
+    ci_red_stale / merge_conflict are never emitted for a Dependabot PR whose flags show ci_failed /
+    conflicted, even before the Dependabot event is due (one reminder chain per problem).
+    The other Dependabot flags (behind, unresponsive, stale) come after every review/CI/landing
+    candidate, so they only get the slot when nothing earlier is due. Other PRs are unaffected.
+
+    A tripped breaker follows the round-cap escalations and replaces every owner candidate. A breaker
+    that already fired on this head (fired_breakers) removes the owner candidates too, even when it no
+    longer trips, so the head gets no owner reminder once a breaker has fired. Breakers never apply to a
+    Dependabot PR, so they never meet the stuck candidates above.
     """
     head = f.get("head_sha")
     if f.get("pr_state") != "open" or f.get("from_fork") is not False:
         return []
     if not isinstance(head, str) or not FULL_SHA_RE.match(head.lower()):
         return []
-    review = _review_candidates(f, now, cfg)
+    stuck = _dependabot_stuck_candidates(f, now, cfg)
+    # Drop the generic candidate on the stuck state itself, not on whether the Dependabot event is due:
+    # during the grace period or without a known head push time the generic one must not start a
+    # second reminder chain either.
+    flags = dependabot_flags(f, now, cfg) or {}
+    replaced = set()
+    if flags.get("ci_failed"):
+        replaced.add(_DEPENDABOT_REPLACES["dependabot_ci_failed"])
+    if flags.get("conflicted"):
+        replaced.add(_DEPENDABOT_REPLACES["dependabot_conflicted"])
+    review = [c for c in _review_candidates(f, now, cfg) if c[0] not in replaced]
     tripped = tripped_breakers(f, cfg)
     if tripped or fired_breakers(f, cfg):
         age = _age(now, f.get("head_pushed_at")) or 0
         kept = [c for c in review if TYPES[c[0]][0] != OWNER]
         cap = [c for c in kept if c[0] in ROUND_CAP_TYPES]
         review = cap + [(kind, age) for kind, _ in tripped] + [c for c in kept if c[0] not in ROUND_CAP_TYPES]
-    return review + _dependabot_candidates(f, now, cfg)
+        return review + _dependabot_candidates(f, now, cfg)
+    # Escalations (round_cap_p1, over_round_cap, ...) keep the slot ahead of the stuck reminders, so the
+    # human approver does not miss them if a new head is pushed before the next sweep.
+    escalate = [c for c in review if TYPES[c[0]][0] == ESCALATE]
+    rest = [c for c in review if TYPES[c[0]][0] != ESCALATE]
+    return escalate + stuck + rest + _dependabot_candidates(f, now, cfg)
+
+
+def _head_review(f):
+    """(marker, on_head, status, in_progress, done) for the live head's Codex review."""
+    head = f["head_sha"]
+    marker = f.get("marker")
+    on_head = isinstance(marker, dict) and sha_eq(marker.get("commit_sha"), head)
+    status = marker.get("status") if on_head else None
+    reviewed_head = any(sha_eq(s, head) for s in f.get("reviewed") or [])
+    in_progress = on_head and status != "completed" and status not in FAILED_MARKER_STATUSES
+    done = (on_head and status == "completed") or (reviewed_head and not in_progress)
+    return marker, on_head, status, in_progress, done
+
+
+def _review_conclusion_unknown(f):
+    """Codex finished the live head but no usable marker on it says whether its findings are resolved,
+    and no open P1 is known. _review_candidates says nothing about CI or landing in this state."""
+    marker, on_head, _status, _in_progress, done = _head_review(f)
+    if not done or (f.get("p1_open") or 0) > 0:
+        return False
+    unresolved = marker.get("has_unresolved_findings") if on_head else None
+    return unresolved is not True and unresolved is not False
 
 
 def _review_candidates(f, now, cfg):
-    head = f["head_sha"]
     t = cfg.t
     hour = 3600
     if f.get("draft") is not False:
@@ -342,12 +457,7 @@ def _review_candidates(f, now, cfg):
     if rounds > cap:
         out.append(("over_round_cap", 0))
 
-    marker = f.get("marker")
-    on_head = isinstance(marker, dict) and sha_eq(marker.get("commit_sha"), head)
-    status = marker.get("status") if on_head else None
-    reviewed_head = any(sha_eq(s, head) for s in f.get("reviewed") or [])
-    in_progress = on_head and status != "completed" and status not in FAILED_MARKER_STATUSES
-    done = (on_head and status == "completed") or (reviewed_head and not in_progress)
+    marker, on_head, status, in_progress, done = _head_review(f)
 
     if not done:
         if in_progress:

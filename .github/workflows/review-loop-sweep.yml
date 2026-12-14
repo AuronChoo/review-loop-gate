@@ -35,9 +35,13 @@ on:
         type: string
         default: L2,L3
       default_tier:
-        description: Risk tier for a PR without a risk label or a risk_tier line in its body (workflow files are always L3).
+        description: Risk tier for a PR without a risk label or a risk_tier line in its body (a file on an L3 path is always L3).
         type: string
         default: L2
+      l3_paths:
+        description: Extra L3 path patterns (comma or newline separated), added to the shipped path rules. Use the same value as the auto-merge caller.
+        type: string
+        default: ""
       thresholds:
         description: Optional overrides, key=int pairs separated by commas (see README).
         type: string
@@ -45,7 +49,7 @@ on:
       own_workflows:
         description: Comma-separated workflow names of the review loop itself; never counted as CI.
         type: string
-        default: Review Loop,Review Loop Sweep,Dependabot Merge
+        default: Review Loop,Review Loop Sweep,Dependabot Merge,Auto Merge
       dry_run:
         description: Plan only; post nothing and write nothing.
         type: boolean
@@ -142,6 +146,7 @@ jobs:
           REVIEW_LOOP_SUPERVISOR: ${{ inputs.supervisor }}
           REVIEW_LOOP_APPROVAL_TIERS: ${{ inputs.approval_tiers }}
           REVIEW_LOOP_DEFAULT_TIER: ${{ inputs.default_tier }}
+          REVIEW_LOOP_L3_PATHS: ${{ inputs.l3_paths }}
           REVIEW_LOOP_THRESHOLDS: ${{ inputs.thresholds }}
           REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
         run: /usr/bin/python3 -I -S -B gate/ops/review-loop-gate/run_gate.py sweep-plan --out "$RUNNER_TEMP/review-loop-sweep-plan.json"

@@ -31,7 +31,7 @@ on:
       own_workflows:
         description: Comma-separated workflow names of the review loop itself; never counted as CI.
         type: string
-        default: Review Loop,Review Loop Sweep,Dependabot Merge
+        default: Review Loop,Review Loop Sweep,Dependabot Merge,Auto Merge
       pr_number:
         description: Evaluate only this pull request number. Empty means every open Dependabot PR.
         type: string
