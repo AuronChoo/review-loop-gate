@@ -508,6 +508,9 @@ def cmd_auto_merge(args, env, http):
         infra_label=env.get("REVIEW_LOOP_INFRA_LABEL") or "",
         hold_labels=env.get("REVIEW_LOOP_HOLD_LABELS"),
         block_on=env.get("REVIEW_LOOP_BLOCK_ON") or dependabot_merge.BLOCK_ON_P1,
+        l0_paths=env.get("REVIEW_LOOP_L0_PATHS") or "",
+        l1_paths=env.get("REVIEW_LOOP_L1_PATHS") or "",
+        l2_paths=env.get("REVIEW_LOOP_L2_PATHS") or "",
     )
     method = dependabot_merge.parse_merge_method(env.get("REVIEW_LOOP_MERGE_METHOD") or "squash")
     dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true"

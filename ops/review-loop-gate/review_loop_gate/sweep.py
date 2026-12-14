@@ -212,18 +212,26 @@ class Config(object):
             raise ConfigError(str(exc)) from None
 
 
-def tier_of(facts, default_tier, rules=None):
+def tier_of(facts, default_tier, rules=None, allow=None):
     """A 'risk:Lx' label sets the tier (lower included); a 'risk_tier: Lx' body line can only raise it;
     any file (or the previous name of a renamed file) that hits an L3 path rule (risk_paths,
     path_rules.json: workflows, gate rules, migrations, public API / auth contracts, deploy, IaC,
     secrets, billing, firmware, plus the caller's l3_paths) makes it L3. Without a label the caller's
-    default_tier is the base."""
+    default_tier is the base.
+
+    With a non-empty allowlist (risk_paths.Allowlist, the caller's l0/l1/l2_paths) the base is the
+    highest tier over the changed paths, a path on no list counting as L3 (default_tier only when the
+    PR has no changed path), and a 'risk:Lx' label can only raise the tier, never lower it."""
     labels = []
     for name in facts.get("labels") or []:
         m = _LABEL_TIER_RE.match(name) if isinstance(name, str) else None
         if m:
             labels.append(int(m.group(1)))
-    tiers = [max(labels) if labels else default_tier]
+    if allow:
+        path_tier = allow.classify(risk_paths.changed_paths(facts))["tier"]
+        tiers = [default_tier if path_tier is None else path_tier] + labels
+    else:
+        tiers = [max(labels) if labels else default_tier]
     body = facts.get("body")
     if isinstance(body, str):
         tiers.extend(int(m.group(1)) for m in _BODY_TIER_RE.finditer(body))

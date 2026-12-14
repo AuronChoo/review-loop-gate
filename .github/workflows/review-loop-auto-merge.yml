@@ -3,7 +3,8 @@ name: Review Loop Auto Merge
 # Labels every open pull request by its changed paths and merges the ordinary ones (L0/L1/L2) by
 # itself once CI is green, no Codex P1 is unresolved and the PR has no open decision item. An L3 PR
 # (workflows, gate rules, migrations, public API / auth contracts, deploy, IaC, secrets, billing,
-# firmware, the caller's l3_paths, or a risk:L3 label) gets the approval label and is never merged
+# firmware, the caller's l3_paths, a file outside the caller's l0/l1/l2_paths allowlists when they
+# are set, or a risk:L3 label) gets the approval label and is never merged
 # here. Rules: ops/review-loop-gate/review_loop_gate/path_rules.json. Every merge pins the evaluated
 # head SHA and is followed by a summary comment on the PR. No secrets.
 
@@ -24,6 +25,18 @@ on:
         default: L2
       l3_paths:
         description: Extra L3 path patterns (comma or newline separated), added to the shipped rules. See README (Path rules).
+        type: string
+        default: ""
+      l0_paths:
+        description: Allowlist of L0 path patterns (comma or newline separated). Setting any of l0/l1/l2_paths turns the allowlist on; see README (Allowlists).
+        type: string
+        default: ""
+      l1_paths:
+        description: Allowlist of L1 path patterns. With the allowlist on, the tier is the highest over the changed files and a file on no list is L3.
+        type: string
+        default: ""
+      l2_paths:
+        description: Allowlist of L2 path patterns. With the allowlist on, a risk:Lx label can only raise the tier, never lower it.
         type: string
         default: ""
       infra_paths:
@@ -152,6 +165,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REVIEW_LOOP_DEFAULT_TIER: ${{ inputs.default_tier }}
           REVIEW_LOOP_L3_PATHS: ${{ inputs.l3_paths }}
+          REVIEW_LOOP_L0_PATHS: ${{ inputs.l0_paths }}
+          REVIEW_LOOP_L1_PATHS: ${{ inputs.l1_paths }}
+          REVIEW_LOOP_L2_PATHS: ${{ inputs.l2_paths }}
           REVIEW_LOOP_INFRA_PATHS: ${{ inputs.infra_paths }}
           REVIEW_LOOP_AUTO_MERGE_LABEL: ${{ inputs.auto_merge_label }}
           REVIEW_LOOP_APPROVAL_LABEL: ${{ inputs.approval_label }}

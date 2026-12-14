@@ -242,5 +242,31 @@ class RulesDocument(unittest.TestCase):
                 rp.load_rules(text)
 
 
+class Allowlist(unittest.TestCase):
+    def test_off_when_every_list_is_empty(self):
+        self.assertFalse(rp.allowlist())
+        self.assertFalse(rp.allowlist(" ", ",\n", ""))
+        self.assertTrue(rp.allowlist(l2_paths="src/"))
+
+    def test_path_tier_is_highest_matching_list_else_l3(self):
+        allow = rp.allowlist("docs/,*.md", "tests/", "src/,docs/api/")
+        self.assertEqual(allow.path_tier("docs/guide.md"), 0)
+        self.assertEqual(allow.path_tier("docs/api/x.txt"), 2)
+        self.assertEqual(allow.path_tier("tests/t.py"), 1)
+        self.assertEqual(allow.path_tier("lib/x.py"), 3)
+        self.assertEqual(allow.classify(["docs/a.txt", "tests/t.py"]), {"tier": 1, "unlisted": []})
+        self.assertEqual(allow.classify(["docs/a.txt", "lib/x.py", "lib/x.py"]), {"tier": 3, "unlisted": ["lib/x.py"]})
+        self.assertEqual(allow.classify([]), {"tier": None, "unlisted": []})
+
+    def test_tier_of_with_allowlist(self):
+        allow = rp.allowlist(l1_paths="tests/")
+        self.assertEqual(sweep.tier_of({"files": ["tests/a.py"]}, 3, allow=allow), 1)
+        self.assertEqual(sweep.tier_of({"files": ["tests/a.py"], "labels": ["risk:L0"]}, 3, allow=allow), 1)
+        self.assertEqual(sweep.tier_of({"files": ["tests/a.py"], "labels": ["risk:L2"]}, 3, allow=allow), 2)
+        self.assertEqual(sweep.tier_of({"files": ["lib/a.py"], "labels": ["risk:L0"]}, 0, allow=allow), 3)
+        # allowlist off: the label still sets the base, lower included
+        self.assertEqual(sweep.tier_of({"files": ["lib/a.py"], "labels": ["risk:L0"]}, 3, allow=rp.allowlist()), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
