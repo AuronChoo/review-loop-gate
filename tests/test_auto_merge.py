@@ -123,6 +123,84 @@ class TierBoundaries(unittest.TestCase):
         self.assertEqual(v["labels"], (["infra", "needs-approval"], []))
 
 
+ALLOW = am.Config(default_tier="L3", l0_paths="docs/,*.md", l1_paths="tests/,src/ui/", l2_paths="src/")
+
+
+class Allowlists(unittest.TestCase):
+    """Caller l0/l1/l2_paths: highest tier over the changed files, unlisted files are L3, labels only raise."""
+
+    def test_all_files_listed_as_l1_gives_l1(self):
+        v = verdict(facts(files=["tests/test_cart.py", "tests/helpers.py"]), ALLOW)
+        self.assertEqual((v["decision"], v["tier"]), ("merge", 1))
+        self.assertEqual(v["paths"]["unlisted"], [])
+
+    def test_highest_tier_over_files_wins(self):
+        self.assertEqual(verdict(facts(files=["README.md"]), ALLOW)["tier"], 0)
+        self.assertEqual(verdict(facts(files=["README.md", "tests/a.py"]), ALLOW)["tier"], 1)
+        self.assertEqual(verdict(facts(files=["README.md", "tests/a.py", "src/cart.py"]), ALLOW)["tier"], 2)
+        # src/ui/ is on both l1 and l2 (via src/): the higher list wins
+        self.assertEqual(verdict(facts(files=["src/ui/button.js"]), ALLOW)["tier"], 2)
+
+    def test_one_unlisted_file_gives_l3(self):
+        v = verdict(facts(files=["tests/test_cart.py", "scripts/release.sh"]), ALLOW)
+        self.assertEqual((v["decision"], v["tier"], v["reason"]), ("skip", 3, "tier_l3"))
+        self.assertEqual(v["paths"]["unlisted"], ["scripts/release.sh"])
+        self.assertEqual(v["labels"], (["needs-approval"], []))
+
+    def test_unlisted_previous_name_of_rename_gives_l3(self):
+        v = verdict(facts(files=["tests/moved.py"], previous_files=["scripts/moved.py"]), ALLOW)
+        self.assertEqual(v["tier"], 3)
+
+    def test_label_lowering_the_tier_is_ignored(self):
+        for label in ("risk:L0", "risk:L1", "risk:L2"):
+            v = verdict(facts(files=["scripts/release.sh"], labels=[label]), ALLOW)
+            self.assertEqual((v["tier"], v["reason"]), (3, "tier_l3"), label)
+        self.assertEqual(verdict(facts(files=["src/cart.py"], labels=["risk:L0"]), ALLOW)["tier"], 2)
+
+    def test_label_and_body_can_raise(self):
+        self.assertEqual(verdict(facts(files=["README.md"], labels=["risk:L2"]), ALLOW)["tier"], 2)
+        self.assertEqual(verdict(facts(files=["README.md"], labels=["risk:L3"]), ALLOW)["reason"], "tier_l3")
+        self.assertEqual(verdict(facts(files=["README.md"], body="risk_tier: L1"), ALLOW)["tier"], 1)
+
+    def test_l3_rules_beat_the_allowlist(self):
+        cfg = am.Config(l0_paths=".github/,docs/", l3_paths="docs/secret/")
+        self.assertEqual(verdict(facts(files=[".github/workflows/ci.yml"]), cfg)["tier"], 3)
+        self.assertEqual(verdict(facts(files=["docs/secret/a.md"]), cfg)["tier"], 3)
+        self.assertEqual(verdict(facts(files=["docs/a.md"]), cfg)["tier"], 0)
+
+    def test_matching_is_case_insensitive_and_anchored(self):
+        self.assertEqual(verdict(facts(files=["TESTS/a.py"]), ALLOW)["tier"], 1)
+        # same syntax as l3_paths: "tests/" (no inner "/") matches at any depth, "src/ui/" is anchored
+        self.assertEqual(verdict(facts(files=["lib/tests/a.py"]), ALLOW)["tier"], 1)
+        self.assertEqual(verdict(facts(files=["lib/src/ui/a.js"]), ALLOW)["tier"], 2)
+        self.assertEqual(verdict(facts(files=["lib/a.py"]), ALLOW)["tier"], 3)
+
+    def test_no_changed_files_falls_back_to_default_tier(self):
+        self.assertEqual(verdict(facts(files=[]), ALLOW)["tier"], 3)
+        self.assertEqual(verdict(facts(files=[]), am.Config(l1_paths="tests/"))["tier"], 2)
+
+    def test_empty_lists_keep_current_behaviour(self):
+        empty = am.Config(l0_paths="", l1_paths=" , \n", l2_paths="")
+        self.assertFalse(empty.allow)
+        for f in (
+            facts(),
+            facts(files=["scripts/release.sh"]),
+            facts(labels=["risk:L0"]),
+            facts(labels=["risk:L1"], files=["scripts/release.sh"]),
+            facts(labels=["risk:L1"], body="risk_tier: L2"),
+            facts(files=["migrations/1.sql"], labels=["risk:L0"]),
+        ):
+            self.assertEqual(verdict(f, empty), verdict(f, CFG))
+        # a label still lowers the default tier when the allowlist is off
+        self.assertEqual(verdict(facts(labels=["risk:L0"]), am.Config(default_tier="L3"))["tier"], 0)
+        self.assertEqual(verdict(facts(files=["scripts/x.sh"]), CFG)["tier"], 2)
+
+    def test_bad_allowlist_patterns_are_config_errors(self):
+        for kw in (dict(l0_paths="*"), dict(l1_paths="../x"), dict(l2_paths="src/[ab]"), dict(l0_paths=",".join("d%d/" % i for i in range(101)))):
+            with self.assertRaises(am.ConfigError, msg=kw):
+                am.Config(**kw)
+
+
 class Preconditions(unittest.TestCase):
     def test_ci_must_be_green(self):
         for ci, why in ((model.CI_RED, "ci_red"), (model.CI_PENDING, "ci_pending"), (model.CI_UNKNOWN, "ci_unknown"),
@@ -550,8 +628,17 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.run_it(REVIEW_LOOP_L3_PATHS="tools/flasher/"), 0)
         self.assertEqual(self.result(1), "skip:tier_l3")
 
+    def test_allowlist_from_env(self):
+        self.gh.add_pr(1, ["tests/test_a.py"])
+        self.gh.add_pr(2, ["tests/test_b.py", "scripts/x.sh"], head=OLD, labels=["risk:L1"])
+        self.assertEqual(self.run_it(REVIEW_LOOP_DEFAULT_TIER="L3", REVIEW_LOOP_L1_PATHS="tests/", REVIEW_LOOP_L0_PATHS="",
+                                     REVIEW_LOOP_L2_PATHS="src/\nlib/"), 0)
+        self.assertEqual(self.result(1), "merged")
+        self.assertEqual(self.result(2), "skip:tier_l3")
+        self.assertIn("tier=L1", self.out)
+
     def test_bad_config_exit_2_before_any_call(self):
-        for kw in (dict(REVIEW_LOOP_L3_PATHS="../x"), dict(REVIEW_LOOP_DEFAULT_TIER="L9"), dict(REVIEW_LOOP_MERGE_METHOD="ff"),
+        for kw in (dict(REVIEW_LOOP_L3_PATHS="../x"), dict(REVIEW_LOOP_L1_PATHS="**"), dict(REVIEW_LOOP_DEFAULT_TIER="L9"), dict(REVIEW_LOOP_MERGE_METHOD="ff"),
                    dict(REVIEW_LOOP_BLOCK_ON="all")):
             self.gh.calls = []
             self.assertEqual(self.run_it(**kw), 2, kw)
@@ -600,7 +687,7 @@ class WorkflowFile(unittest.TestCase):
         text = self.text()
         run = text[text.index("        run: |\n          set -euo pipefail\n          args=(auto-merge)"):]
         self.assertNotIn("${{", run)
-        for name in ("default_tier", "l3_paths", "infra_paths", "auto_merge_label", "approval_label", "infra_label",
+        for name in ("default_tier", "l3_paths", "l0_paths", "l1_paths", "l2_paths", "infra_paths", "auto_merge_label", "approval_label", "infra_label",
                      "hold_labels", "create_labels", "merge", "block_on", "merge_method", "own_workflows", "dry_run", "pr_number"):
             self.assertIn(": ${{ inputs.%s }}" % name, text, name)
 
@@ -608,6 +695,9 @@ class WorkflowFile(unittest.TestCase):
         text = (ROOT / "examples" / "auto-merge-caller.yml").read_text(encoding="utf-8")
         self.assertIn("permissions: {actions: read, checks: read, contents: write, issues: write, pull-requests: write, statuses: read}", text)
         self.assertIn("name: Auto Merge\n", text)
+        for name in ("l0_paths", "l1_paths", "l2_paths"):
+            self.assertIn("      %s: " % name, text)
+            self.assertIn("`%s`" % name, (ROOT / "README.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

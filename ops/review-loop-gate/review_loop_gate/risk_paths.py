@@ -13,6 +13,10 @@ differently cased directory never escapes a rule):
 
 A renamed file counts under both its new and its previous name, so moving a migration out of
 migrations/ is still L3.
+
+Allowlists (l0_paths / l1_paths / l2_paths, auto-merge only): when a caller sets any of them, every
+changed path gets the highest tier among the lists it matches, a path on none of them is L3, and the
+PR's path tier is the highest over all of its paths. Empty lists leave the tier rules unchanged.
 """
 
 import json
@@ -134,6 +138,41 @@ def ruleset(l3_paths="", infra_paths="", base=None):
     if extra_infra:
         rules.append(Rule(CALLER_INFRA, None, True, extra_infra, "caller infra path"))
     return rules
+
+
+class Allowlist(object):
+    """The caller's l0/l1/l2 path lists. Falsy when every list is empty (the allowlist is off)."""
+
+    def __init__(self, l0_paths="", l1_paths="", l2_paths=""):
+        self.lists = []
+        for level, value in ((0, l0_paths), (1, l1_paths), (2, l2_paths)):
+            patterns = split_patterns(value)
+            if patterns:
+                self.lists.append((level, patterns, [compile_pattern(p) for p in patterns]))
+
+    def __bool__(self):
+        return bool(self.lists)
+
+    def path_tier(self, path):
+        """The highest tier among the lists that match path; 3 when none does."""
+        levels = [level for level, _p, compiled in self.lists if any(rx.fullmatch(path) for rx in compiled)]
+        return max(levels) if levels else 3
+
+    def classify(self, paths):
+        """{"tier": highest path tier, or None without paths, "unlisted": [paths on no list]}"""
+        tiers, unlisted = [], []
+        for path in paths or []:
+            if not isinstance(path, str) or not path:
+                continue
+            t = self.path_tier(path)
+            tiers.append(t)
+            if t == 3 and path not in unlisted:
+                unlisted.append(path)
+        return {"tier": max(tiers) if tiers else None, "unlisted": unlisted}
+
+
+def allowlist(l0_paths="", l1_paths="", l2_paths=""):
+    return Allowlist(l0_paths, l1_paths, l2_paths)
 
 
 _DEFAULT = []

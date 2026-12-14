@@ -11,6 +11,9 @@ an L3 PR; the auto-merge label on any other PR. The approval label is never remo
 (a human removes it), and while it is on a PR the PR is held and does not get the auto-merge label.
 The auto-merge label is informational: adding it by hand merges nothing.
 
+With the caller's l0/l1/l2_paths allowlists set, the tier is the highest over the changed files, a
+file on no list is L3, and a risk:Lx label can only raise the tier (sweep.tier_of).
+
 Input is the facts dict of sweep_facts.gather_pr (github_facts.gather_facts plus mergeable, labels,
 body, files, previous_files, p1_open, reviewed).
 """
@@ -109,6 +112,9 @@ class Config(object):
         infra_label="",
         hold_labels=None,
         block_on=BLOCK_ON_P1,
+        l0_paths="",
+        l1_paths="",
+        l2_paths="",
     ):
         tier = (default_tier or "L2").strip()
         m = re.match(r"\AL([0-3])\Z", tier)
@@ -117,6 +123,7 @@ class Config(object):
         self.default_tier = int(m.group(1))
         try:
             self.rules = risk_paths.ruleset(l3_paths, infra_paths)
+            self.allow = risk_paths.allowlist(l0_paths, l1_paths, l2_paths)
         except risk_paths.ConfigError as exc:
             raise ConfigError(str(exc)) from None
         self.labels = {
@@ -153,8 +160,10 @@ def _has(labels, name):
 
 def tier(facts, cfg):
     """(tier 0..3, path classification). The tier rules are sweep.tier_of, shared with the sweep."""
-    cls = risk_paths.classify(risk_paths.changed_paths(facts), cfg.rules)
-    return tier_of(facts, cfg.default_tier, cfg.rules), cls
+    paths = risk_paths.changed_paths(facts)
+    cls = risk_paths.classify(paths, cfg.rules)
+    cls["unlisted"] = cfg.allow.classify(paths)["unlisted"] if cfg.allow else []
+    return tier_of(facts, cfg.default_tier, cfg.rules, cfg.allow), cls
 
 
 def plan_labels(facts, cfg, pr_tier, cls):

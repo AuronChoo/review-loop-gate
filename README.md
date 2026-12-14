@@ -196,6 +196,16 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 
 等级与 sweep 用同一套规则（`sweep.tier_of`）：`risk:Lx` 标签定基准（可调低），没有标签用 `default_tier`（默认 L2）；正文 `risk_tier: Lx` 只能调高；改动命中任一 L3 路径规则一律 L3。
 
+**路径白名单（`l0_paths`／`l1_paths`／`l2_paths`，可选）**：三个输入都为空时按上面的规则（现行行为不变）。任一不为空即开启白名单：
+
+- 每个改动文件（含重命名前的旧路径）取它命中的白名单中最高的等级；**不在任何白名单上的文件算 L3**。PR 的路径等级是所有改动文件的最大值。同一文件命中多个白名单时取最高的。
+- `l3_paths` 与内置 L3 路径规则照旧：命中即 L3，白名单盖不掉。
+- `risk:Lx` 标签**只能调高，不能调低**（白名单关闭时标签仍可调低）；正文 `risk_tier: Lx` 照旧只能调高。
+- `default_tier` 只在 PR 没有任何改动文件时作基准。
+- 模式语法与 `l3_paths` 相同（见下文「路径规则」），逗号或换行分隔，每个输入最多 100 条；不合法的模式是配置错误（exit 2）。
+- 例：`l0_paths: "docs/,*.md"`、`l1_paths: "tests/"`、`l2_paths: "src/"`：只改 `tests/` 的 PR 是 L1；同时改了 `scripts/x.sh`（不在白名单）就是 L3，等人批准。
+- 白名单目前只在 auto-merge；sweep 仍按 `risk:Lx` 标签与 `default_tier` 分级，两边对同一 PR 的等级可能不同（sweep 只发通知，不合并）。
+
 | 等级 | 例子 | 处理 |
 |---|---|---|
 | L0／L1／L2（一般） | 文档、测试、一般跨模块功能、重构、dev 脚本、业务代码 | 贴 `auto-merge`；条件满足时自动合并，合并后在 PR 上发摘要 |
@@ -259,7 +269,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 
 ### 接入
 
-复制 `examples/auto-merge-caller.yml` 到调用方 repo 的 `.github/workflows/auto-merge.yml`，按完整 SHA 钉住 `uses:` 与 `gate_ref`，填 `<CI_WORKFLOW_NAME>`、`l3_paths`、`approval_label`。workflow 名保持 `Auto Merge`（在 `own_workflows` 默认值里）。触发：PR 事件（含 `edited`、`labeled`、`unlabeled`，正文或标签变化立即重算）、Codex 留言、CI 完成、每小时的 `schedule`（`pr_number` 为空时按与 sweep 相同的窗口规则每次处理 50 个 open PR：窗口号是 `(当前 Unix 秒 // 3600) % 窗口数`，所以 open PR 超过 50 个的 repo 必须每小时运行，否则有的窗口永远轮不到）、手动 `workflow_dispatch`（`dry_run` 只评估，不写标签不合并）。`merge: false` 只贴标不合并，适合先观察。同时把 sweep 的 `approval_tiers` 改成 `L3`（L2 不再等人），并给 sweep 填同样的 `l3_paths`。
+复制 `examples/auto-merge-caller.yml` 到调用方 repo 的 `.github/workflows/auto-merge.yml`，按完整 SHA 钉住 `uses:` 与 `gate_ref`，填 `<CI_WORKFLOW_NAME>`、`l3_paths`、`approval_label`，以及可选的 `l0_paths`／`l1_paths`／`l2_paths`（不用就填 `""`）。workflow 名保持 `Auto Merge`（在 `own_workflows` 默认值里）。触发：PR 事件（含 `edited`、`labeled`、`unlabeled`，正文或标签变化立即重算）、Codex 留言、CI 完成、每小时的 `schedule`（`pr_number` 为空时按与 sweep 相同的窗口规则每次处理 50 个 open PR：窗口号是 `(当前 Unix 秒 // 3600) % 窗口数`，所以 open PR 超过 50 个的 repo 必须每小时运行，否则有的窗口永远轮不到）、手动 `workflow_dispatch`（`dry_run` 只评估，不写标签不合并）。`merge: false` 只贴标不合并，适合先观察。同时把 sweep 的 `approval_tiers` 改成 `L3`（L2 不再等人），并给 sweep 填同样的 `l3_paths`。
 
 权限：`actions: read`、`checks: read`、`contents: write`、`issues: write`（建标签、发摘要）、`pull-requests: write`、`statuses: read`；不需要任何 secret。branch protection 的必需审阅或检查仍然有效（GitHub 拒绝时记 `merge_failed:<状态码>`）；改了 workflow 文件的 PR，`github.token` 本来也合并不了。fork PR 上的 `pull_request` 运行只有只读 token，贴标会记警告；定时运行会补上。每行输出：`review-loop-auto-merge: pr=N head=<12 位> tier=Lx labels=+<加> -<摘> result=merged|skip:<原因>|merge_failed:<状态码>|dry_run_would_merge|label_only_would_merge|read_failed`。
 

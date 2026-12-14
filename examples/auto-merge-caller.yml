@@ -26,6 +26,13 @@ jobs:
       gate_ref: <GATE_SHA_40_HEX>
       default_tier: L2
       l3_paths: "<EXTRA_L3_PATHS>"  # e.g. "services/payments/,tools/flasher/"; "" for none
+      # Optional allowlists. Leave all three "" to keep the label/default_tier rules above. Once any is
+      # set, a PR's tier is the highest over its changed files, a file on no list is L3, and a
+      # risk:Lx label can only raise the tier. e.g. l0_paths: "docs/,*.md", l1_paths: "tests/",
+      # l2_paths: "src/"
+      l0_paths: "<L0_PATHS>"
+      l1_paths: "<L1_PATHS>"
+      l2_paths: "<L2_PATHS>"
       approval_label: <APPROVAL_LABEL>  # e.g. needs-approval
       pr_number: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '') }}
       dry_run: ${{ inputs.dry_run == true }}
