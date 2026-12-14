@@ -1,0 +1,9 @@
+# Managed by AuronChoo/agents ops/repo-as-code (issue #158).
+# Edit ops/repo-as-code/config/repos.json there, not this file.
+# Paths that do not exist in this repo are harmless placeholders.
+
+/.github/CODEOWNERS  @AuronChoo
+/.github/workflows/  @AuronChoo
+/terraform/          @AuronChoo
+/infra/terraform/    @AuronChoo
+/migrations/         @AuronChoo
