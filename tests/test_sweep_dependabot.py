@@ -621,9 +621,9 @@ class DependabotCounts(unittest.TestCase):
                 self.assertIsInstance(payload["dependabot"], dict)
             else:
                 self.assertIsNone(payload["dependabot"])
-        # the compare API is read for Dependabot PRs only
-        compares = sorted(u.rsplit("...", 1)[1] for u in self.urls if "/compare/" in u)
-        self.assertEqual(compares, ["d" * 40, "e" * 40, "f" * 40])
+        # Dependabot PRs read base...head (dependabot_behind); the human PR reads head...base (base overlap)
+        compares = sorted(u.split("/compare/", 1)[1].split("?")[0] for u in self.urls if "/compare/" in u)
+        self.assertEqual(compares, ["9" * 40 + "...main", "main..." + "d" * 40, "main..." + "e" * 40, "main..." + "f" * 40])
 
     def test_draft_answered_by_newer_head_commit(self):
         human = {"login": "someone", "type": "User"}

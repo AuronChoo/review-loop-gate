@@ -82,6 +82,49 @@ def behind_by(api_get, repo, base_ref, head):
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+COMPARE_FILE_CAP = 300
+
+
+def changed_names(files):
+    """Every path a list of compare or PR file entries touches: new names and the old names of renames."""
+    out = set()
+    for f in files:
+        if isinstance(f, dict):
+            for key in ("filename", "previous_filename"):
+                if isinstance(f.get(key), str) and f[key]:
+                    out.add(f[key])
+    return out
+
+
+def base_overlap(api_get, repo, base_ref, head, pr_files):
+    """(behind_by, overlap) for a PR head against its base branch.
+
+    One read of GET compare/{head}...{base_ref}: its ahead_by is the number of base commits the head lacks
+    (0 once the base is merged or rebased into the head) and its files are what the base changed since the
+    two split. overlap is the sorted list of paths both the base and the PR changed (old names of renames
+    included); [] when the head is up to date. Unknown is None: behind_by None when the compare cannot be
+    read; overlap None when the head is behind but the base files cannot be judged (an unusable payload, or
+    COMPARE_FILE_CAP files or more, where GitHub truncates the list).
+    """
+    if not isinstance(base_ref, str) or not base_ref or not isinstance(head, str):
+        return None, None
+    try:
+        data = api_get("/repos/%s/compare/%s...%s" % (repo, head, quote(base_ref, safe="/")))
+    except ApiError:
+        return None, None
+    behind = data.get("ahead_by") if isinstance(data, dict) else None
+    if not isinstance(behind, int) or isinstance(behind, bool) or behind < 0:
+        return None, None
+    if behind == 0:
+        return 0, []
+    files = data.get("files")
+    if not isinstance(files, list) or len(files) >= COMPARE_FILE_CAP:
+        return behind, None
+    if not all(isinstance(f, dict) and isinstance(f.get("filename"), str) for f in files):
+        return behind, None
+    return behind, sorted(changed_names(files) & changed_names(pr_files))
+
+
 def _codex_marker(comments):
     marked = [
         c
@@ -359,6 +402,7 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None, read_fix_round
     facts["body"] = raw.get("body") if isinstance(raw.get("body"), str) else ""
     facts["created_at"] = epoch(raw.get("created_at"))
     facts["behind_by"] = None
+    facts["base_overlap"] = None
     head = facts.get("head_sha")
     if facts["pr_state"] != "open" or facts["from_fork"] or not isinstance(head, str):
         return facts
@@ -403,4 +447,8 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None, read_fix_round
     facts["previous_files"] = [
         f.get("previous_filename") for f in files if isinstance(f, dict) and isinstance(f.get("previous_filename"), str)
     ]
+    if not dependabot:
+        # Dependabot keeps its own behind_by (dependabot_behind); every other open non-draft PR gets the
+        # base overlap check (sweep rebase_required, auto-merge base_overlap).
+        facts["behind_by"], facts["base_overlap"] = base_overlap(api_get, repo, facts.get("base_ref"), head, files)
     return facts

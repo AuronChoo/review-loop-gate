@@ -130,6 +130,7 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 | `round_cap_reached` | 已到轮数上限、有未解决发现但没有 P1，且 CI 绿或无 CI（CI 红或没有结果时先按 `ci_red_stale`／`ci_stuck` 处理） | owner（按 owner-accepted 收尾） | 提醒 |
 | `ci_red_stale`／`ci_stuck` | Codex 审完后 CI 红超过 `ci_red_hours`／没有结果超过 `ci_stuck_hours` | owner | 提醒 |
 | `merge_conflict` | 审完、CI 绿，但 PR 合不进 base，超过 `conflict_hours` | owner | 提醒 |
+| `rebase_required` | 审完、CI 绿、`mergeable` 不是 false，但 head 落后 base，且 base 自分岔点后改过的文件与本 PR 改的文件有交集（见下），超过 `conflict_hours`；这时不发 `ready_unmerged`／`approval_needed` | owner（先更新 base：rebase 或把 base merge 进来，再让闸门对新 head 重跑） | 提醒 |
 | `ready_unmerged` | 审完、无未解决发现、CI 绿或无 CI，超过 `ready_hours`，等级不在 `approval_tiers` | owner | 提醒 |
 | `draft_idle` | draft 超过 `draft_hours` 没有更新 | owner | 提醒 |
 | `round_cap_p1` | 已到上限，还有未解决的 Codex P1（任何一轮） | escalate | 每个 head 一次 |
@@ -147,6 +148,7 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 | `dependabot_conflicted` | Dependabot PR 合不进 base（`mergeable` 为 `false`），距 head 推送超过 `conflict_hours` | owner（不等 Dependabot，交给 coding agent rebase 或解决冲突；非 Dependabot 的推送之后 Dependabot 自动合并不再落地该 PR，之后按该 PR 正常的审查与合并规则收尾：重新确认最新 head 的审查结论和未解决的 P1，规则要求时由人决定） | 提醒 |
 | `owner_unresponsive` | 某类提醒已发满 `max_reminders` 次，再过 `remind_every_hours` 仍没变化 | supervisor | 每个 head 每类一次 |
 
+- 共用文件的后合并者（`rebase_required`）：对每个 open、非 draft、非 Dependabot 的 PR，sweep 读一次 `GET compare/{head}...{base_ref}`：其 `ahead_by` 记为 `behind_by`（base 有、head 没有的 commit 数；base 已 rebase 或 merge 进 head 时为 0），其 `files` 是 base 自分岔点后改过的文件，与 PR 的文件列表（`pulls/{n}/files`，分页）取交集，改名前后的路径都比对。只落后、没有交集不提醒（否则每次合并后几乎所有 PR 都要重跑）。compare 最多列 300 个文件：达到 300 个或回应不可用时交集记为未知，sweep 不因未知提醒，由自动合并挡下（`base_overlap_unknown`）。`mergeable` 为 false 时仍按 `merge_conflict` 处理。更新 base 后是新 head：账本清空、Codex 重审，多一轮审查可能碰到轮数上限（`round_cap_new_head`）。Dependabot PR 仍用自己的 `dependabot_behind`。
 - 审完但结论未知：Codex 审完了当前 head（PR review 或回执），但 head 上没有可用的状态标记（看不出发现是否已解决）时，sweep 不发任何收尾类事件（`ready_unmerged`、`approval_needed`、`round_cap_reached`），也不发 CI 类提醒；只有独立读到的未解决 P1 仍按 P1 规则处理。
 - 断路器：review loop 不收敛时请人决定。四个都是可选的，阈值默认 `0`，即关闭；不设阈值时 sweep 的行为与以前完全相同。
   - 计入的文件：不算 `docs/` 或 `tests/` 开头的路径，不算路径里含 `/tests/`、`/test/`、`.test.`、`.spec.` 的文件，不算 `.md` 文件，也不算锁文件（`package-lock.json`、`pnpm-lock.yaml`、`yarn.lock`、`poetry.lock`、`uv.lock`、`Cargo.lock`、`go.sum`）。三个规模类断路器（新文件计数也一样）只用这一条规则。
@@ -223,8 +225,9 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - 恰好一条 Codex 状态标记，`completed` 且针对当前 head；Codex 审过的不同 commit 数不超过该等级的轮数上限（`over_round_cap`）。
 - **CI 绿**（`none`、`pending`、`unknown`、`red` 都不算；没有 CI 的 repo 永远不会自动合并）。
 - **未解决的 Codex P1 为 0**（读法与 sweep、dependabot-merge 相同；读不全时按保守口径）。`block_on: any` 时标记里 `has_unresolved_findings` 不是 false 也挡。
+- **共用文件已更新 base**：head 落后 base 且 base 自分岔点后改过的文件与本 PR 有交集时不合并（`base_overlap`），先更新 base（rebase 或 merge 皆可）再让闸门重跑；落后但交集未知（compare 读不到，或 base 改了 300 个以上文件）也不合并（`base_overlap_unknown`）。只落后、没有交集照常合并；base 已并入 head（`behind_by` 为 0）视为已更新。读法与 sweep 的 `rebase_required` 相同。
 
-合并调用 `PUT /repos/{repo}/pulls/{n}/merge`，带评估时的 head SHA 与 `merge_method`；head 变了 GitHub 会拒绝。合并成功后在 PR 上发一条以 `<!-- review-loop-auto-merge:v1 -->` 开头的**事后摘要**（等级、head、合并 commit、CI、P1 数、轮数、命中的路径规则），同样写进 job summary。注意：用 `github.token` 的合并不会触发 `push` workflow，也不会触发 gate 的 `merged` 通知（见上文限制），所以摘要由本 job 自己发。
+合并调用 `PUT /repos/{repo}/pulls/{n}/merge`，带评估时的 head SHA 与 `merge_method`；head 变了 GitHub 会拒绝。合并成功后在 PR 上发一条以 `<!-- review-loop-auto-merge:v1 -->` 开头的**事后摘要**（等级、head、合并 commit、CI、P1 数、轮数、base 是否落后、命中的路径规则），同样写进 job summary。注意：用 `github.token` 的合并不会触发 `push` workflow，也不会触发 gate 的 `merged` 通知（见上文限制），所以摘要由本 job 自己发。
 
 ### 贴标
 

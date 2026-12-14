@@ -1,7 +1,8 @@
 """Auto-merge decision and PR labels for ordinary (L0/L1/L2) pull requests. Pure, no I/O.
 
-Rule: a PR that is not L3 merges by itself when CI is green, no Codex P1 is unresolved and the PR has
-no open decision item. An L3 PR (any L3 path hit, a risk:L3 label, a risk_tier: L3 body line, or an
+Rule: a PR that is not L3 merges by itself when CI is green, no Codex P1 is unresolved, the PR has
+no open decision item, and the head is not behind its base on a file the base also changed since the PR
+branched off (base_state: update the base and rerun the gate first). An L3 PR (any L3 path hit, a risk:L3 label, a risk_tier: L3 body line, or an
 L3 default tier) is never merged here: it waits for a human. The tier comes from the PR's facts and
 the path rules (risk_paths), never from the labels this job writes, so a label that is missing,
 removed or added by hand can never let an L3 PR through.
@@ -69,6 +70,8 @@ REASONS = frozenset(
         "unresolved_findings",
         "merge_conflict",
         "mergeability_unknown",
+        "base_overlap",
+        "base_overlap_unknown",
     }
     | set(CI_REASONS.values())
 )
@@ -208,6 +211,21 @@ def _rounds(reviewed):
     return len(seen)
 
 
+def base_state(f):
+    """None when the head is up to date with its base (rebased or with the base merged in) or behind it
+    without a shared file; "base_overlap" when it is behind and the base changed a file the PR changes;
+    "base_overlap_unknown" when either is unknown (compare unreadable, or the base changed too many files
+    to list). Being behind alone never blocks: that would hold nearly every PR after each merge."""
+    behind, overlap = f.get("behind_by"), f.get("base_overlap")
+    if not isinstance(behind, int) or isinstance(behind, bool) or behind < 0:
+        return "base_overlap_unknown"
+    if behind == 0:
+        return None
+    if not isinstance(overlap, list) or not all(isinstance(p, str) for p in overlap):
+        return "base_overlap_unknown"
+    return "base_overlap" if overlap else None
+
+
 def evaluate(facts, cfg):
     """{"decision": "merge"|"skip", "reason": first failing reason or READY, "reasons": [...],
     "tier": 0..3, "paths": classification, "labels": (add, remove), "open_items": n}"""
@@ -272,6 +290,9 @@ def evaluate(facts, cfg):
         reasons.append("merge_conflict")
     elif mergeable is not True:
         reasons.append("mergeability_unknown")
+    overlap = base_state(f)
+    if overlap is not None:
+        reasons.append(overlap)
 
     out = {
         "tier": pr_tier,
@@ -290,6 +311,13 @@ def evaluate(facts, cfg):
 SUMMARY_MARKER = "<!-- review-loop-auto-merge:v1 -->"
 
 
+def _base_line(facts):
+    behind = facts.get("behind_by")
+    if behind == 0:
+        return "up to date"
+    return "behind by %s commit(s), no file changed on both sides" % behind
+
+
 def merge_summary(facts, verdict, merge_sha):
     """The post-merge summary comment. Facts only: no token, no URL other than the PR's own context."""
     head = (facts.get("head_sha") or "").lower()
@@ -303,6 +331,7 @@ def merge_summary(facts, verdict, merge_sha):
         "- CI: `%s`; unresolved Codex P1: %d; Codex review: completed on this head; review rounds: %d"
         % (facts.get("ci"), int(facts.get("p1_open") or 0), verdict["rounds"]),
         "- open decision items: none; hold labels: none",
+        "- base: %s" % _base_line(facts),
         "- path rules hit: %s" % ("; ".join("`%s`" % h for h in hits) if hits else "none (ordinary change)"),
         "",
         "Revert with a new PR if this should not have landed.",

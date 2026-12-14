@@ -56,6 +56,8 @@ def facts(**kw):
         "body": "Refactor the cart module.",
         "files": ["src/cart.py", "tests/test_cart.py"],
         "previous_files": [],
+        "behind_by": 0,
+        "base_overlap": [],
     }
     f.update(kw)
     return f
@@ -340,7 +342,7 @@ class FakeGitHub(object):
         self.label_create_code = 201
         self.put_code = 200
 
-    def add_pr(self, n, files, previous=None, **kw):
+    def add_pr(self, n, files, previous=None, compare=None, **kw):
         pr = pr_payload(n, **kw)
         head = pr["head"]["sha"]
         self.listing.append(pr)
@@ -364,6 +366,7 @@ class FakeGitHub(object):
                 "/repos/%s/pulls/%d/reviews" % (REPO, n): [],
                 "/repos/%s/pulls/%d/comments" % (REPO, n): [],
                 "/repos/%s/pulls/%d/files" % (REPO, n): file_items,
+                "/repos/%s/compare/%s...main" % (REPO, head): compare or {"ahead_by": 0, "files": []},
             }
         )
         return pr
