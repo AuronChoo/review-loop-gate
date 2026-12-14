@@ -5,14 +5,15 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from review_loop_gate import dependabot_merge, model
+from review_loop_gate import auto_merge, dependabot_merge, model
 from review_loop_gate.decide import decide, decide_pr_event, triage_event
 from review_loop_gate.deliver import DeliveryError, deliver
-from review_loop_gate.github_facts import ApiError, gather_facts, pr_facts
+from review_loop_gate.github_facts import ApiError, gather_facts, paged, pr_facts
 from review_loop_gate.payload import build_payload
 from review_loop_gate.signature import unwrap, verify
 from review_loop_gate import sweep, sweep_facts
@@ -83,6 +84,9 @@ class GitHub:
 
     def put(self, path, obj):
         return self._call("PUT", path, obj)
+
+    def delete(self, path):
+        return self._call("DELETE", path)
 
 
 def _append(path, text):
@@ -168,6 +172,7 @@ def _sweep_config(env):
         approval_tiers=env.get("REVIEW_LOOP_APPROVAL_TIERS", "L2,L3"),
         default_tier=env.get("REVIEW_LOOP_DEFAULT_TIER") or "L2",
         thresholds=env.get("REVIEW_LOOP_THRESHOLDS") or "",
+        l3_paths=env.get("REVIEW_LOOP_L3_PATHS") or "",
     )
 
 
@@ -201,7 +206,7 @@ def cmd_sweep_plan(args, env, http, clock):
             errors += 1
             rows.append((pr, "-", "read_failed", type(exc).__name__))
             continue
-        facts["tier"] = sweep.tier_of(facts, cfg.default_tier)
+        facts["tier"] = sweep.tier_of(facts, cfg.default_tier, cfg.rules)
         flags = sweep.dependabot_flags(facts, now, cfg)
         if flags is not None:
             bots["open"] += 1
@@ -394,6 +399,180 @@ def cmd_dependabot_merge(args, env, http):
     return 1 if errors else 0
 
 
+AUTO_MERGE_PREFIX = "review-loop-auto-merge"
+
+
+def _quote(name):
+    return urllib.parse.quote(name, safe="")
+
+
+def _ensure_label(gh, repo, name, key, create, cache):
+    """True when the label exists in the repository (created here when missing and create is on).
+
+    A missing label is never left to POST /issues/{n}/labels, which would create it silently or fail
+    depending on the token. When it cannot be created this logs a warning and returns False: the
+    caller skips that one label and goes on. Labels are for people; the merge decision never reads them.
+    """
+    if name in cache:
+        return cache[name]
+    try:
+        gh.get("/repos/%s/labels/%s" % (repo, _quote(name)))
+        cache[name] = True
+        return True
+    except ApiError as exc:
+        if exc.status != 404:
+            print("%s: warning: label %r could not be read (%s); not applied" % (AUTO_MERGE_PREFIX, name, exc.status))
+            cache[name] = False
+            return False
+    if not create:
+        print("%s: warning: label %r does not exist in %s and create_labels is off; not applied" % (AUTO_MERGE_PREFIX, name, repo))
+        cache[name] = False
+        return False
+    color, description = auto_merge.LABEL_SPECS[key]
+    try:
+        gh.post("/repos/%s/labels" % repo, {"name": name, "color": color, "description": description})
+        print("%s: created label %r" % (AUTO_MERGE_PREFIX, name))
+        cache[name] = True
+    except ApiError as exc:
+        # 422: another run created it a moment ago.
+        cache[name] = exc.status == 422
+        if not cache[name]:
+            print("%s: warning: label %r is missing and could not be created (%s); not applied" % (AUTO_MERGE_PREFIX, name, exc.status))
+    return cache[name]
+
+
+def _apply_labels(gh, repo, pr, add, remove, cfg, create, cache):
+    """(added, removed, warnings). Never raises for a label problem."""
+    keys = {v: k for k, v in cfg.labels.items()}
+    added, removed, warnings = [], [], 0
+    for name in add:
+        if not _ensure_label(gh, repo, name, keys[name], create, cache):
+            warnings += 1
+            continue
+        try:
+            gh.post("/repos/%s/issues/%d/labels" % (repo, pr), {"labels": [name]})
+            added.append(name)
+        except ApiError as exc:
+            warnings += 1
+            print("%s: warning: pr=%s label %r not added (%s)" % (AUTO_MERGE_PREFIX, pr, name, exc.status))
+    for name in remove:
+        try:
+            gh.delete("/repos/%s/issues/%d/labels/%s" % (repo, pr, _quote(name)))
+            removed.append(name)
+        except ApiError as exc:
+            if exc.status != 404:
+                warnings += 1
+                print("%s: warning: pr=%s label %r not removed (%s)" % (AUTO_MERGE_PREFIX, pr, name, exc.status))
+    return added, removed, warnings
+
+
+def _merge_commit(gh, repo, pr, head, method):
+    """(result, merge sha or None)."""
+    try:
+        reply = gh.put("/repos/%s/pulls/%d/merge" % (repo, pr), {"sha": head, "merge_method": method})
+    except ApiError as exc:
+        return "merge_failed:%s" % (exc.status if isinstance(exc.status, int) else "none"), None
+    except Exception:  # never let one merge stop the others; no message, it may echo request data
+        return "merge_failed:none", None
+    if isinstance(reply, dict) and reply.get("merged") is True:
+        sha = reply.get("sha")
+        return "merged", sha if isinstance(sha, str) else None
+    return "merge_failed:200", None
+
+
+def _ensure_files(gh, facts, repo, pr):
+    """gather_pr skips the file list of a draft; the labels need it anyway."""
+    if isinstance(facts.get("files"), list) or facts.get("pr_state") != "open":
+        return
+    files = paged(gh.get, "/repos/%s/pulls/%d/files" % (repo, pr))
+    facts["files"] = [f.get("filename") for f in files if isinstance(f, dict)]
+    facts["previous_files"] = [
+        f.get("previous_filename") for f in files if isinstance(f, dict) and isinstance(f.get("previous_filename"), str)
+    ]
+
+
+def cmd_auto_merge(args, env, http):
+    """Label every open PR by its path rules and merge the ordinary (not L3) ones that are ready.
+
+    Each merge pins the evaluated head SHA. A merged PR gets a summary comment. Label problems and
+    merge refusals are outcomes (exit 0); a failed read is exit 1, after the other PRs were handled.
+    """
+    repo = env.get("GITHUB_REPOSITORY")
+    cfg = auto_merge.Config(
+        default_tier=env.get("REVIEW_LOOP_DEFAULT_TIER") or "L2",
+        l3_paths=env.get("REVIEW_LOOP_L3_PATHS") or "",
+        infra_paths=env.get("REVIEW_LOOP_INFRA_PATHS") or "",
+        auto_merge_label=env.get("REVIEW_LOOP_AUTO_MERGE_LABEL") or "",
+        approval_label=env.get("REVIEW_LOOP_APPROVAL_LABEL") or "",
+        infra_label=env.get("REVIEW_LOOP_INFRA_LABEL") or "",
+        hold_labels=env.get("REVIEW_LOOP_HOLD_LABELS"),
+        block_on=env.get("REVIEW_LOOP_BLOCK_ON") or dependabot_merge.BLOCK_ON_P1,
+    )
+    method = dependabot_merge.parse_merge_method(env.get("REVIEW_LOOP_MERGE_METHOD") or "squash")
+    dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true"
+    do_merge = env.get("REVIEW_LOOP_MERGE", "true") != "false"
+    create = env.get("REVIEW_LOOP_CREATE_LABELS", "true") != "false"
+    own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
+    gh = GitHub(env, http)
+    if args.pr is not None:
+        numbers, dropped = [args.pr], 0
+    else:
+        numbers, dropped = open_prs(gh.get, repo, now=int(time.time()))
+    rows, errors, merged, warnings, cache = [], 0, 0, 0, {}
+    for pr in numbers:
+        try:
+            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post)
+            _ensure_files(gh, facts, repo, pr)
+        except Exception:  # one PR must not stop the others; class names and messages stay out of the log
+            errors += 1
+            rows.append((pr, "-", "-", "-", "read_failed"))
+            continue
+        if facts.get("pr_state") != "open":
+            rows.append((pr, "-", "-", "-", "skip:pr_not_open"))
+            continue
+        verdict = auto_merge.evaluate(facts, cfg)
+        raw_head = facts.get("head_sha")
+        head = raw_head.lower() if isinstance(raw_head, str) else ""
+        add, remove = verdict["labels"]
+        if dry_run:
+            label_note = "+%s -%s" % (",".join(add) or "none", ",".join(remove) or "none")
+        else:
+            added, removed, warn = _apply_labels(gh, repo, pr, add, remove, cfg, create, cache)
+            warnings += warn
+            label_note = "+%s -%s" % (",".join(added) or "none", ",".join(removed) or "none")
+        for line in auto_merge.risk_paths.summarize(verdict["paths"]["hits"]):
+            print("%s: pr=%s path %s" % (AUTO_MERGE_PREFIX, pr, line))
+        if verdict["decision"] != auto_merge.MERGE:
+            result = "skip:%s" % verdict["reason"]
+        elif dry_run:
+            result = "dry_run_would_merge"
+        elif not do_merge:
+            result = "label_only_would_merge"
+        else:
+            result, sha = _merge_commit(gh, repo, pr, head, method)
+            if result == "merged":
+                merged += 1
+                summary = auto_merge.merge_summary(facts, verdict, sha)
+                try:
+                    gh.post("/repos/%s/issues/%d/comments" % (repo, pr), {"body": summary})
+                except ApiError as exc:
+                    warnings += 1
+                    print("%s: warning: pr=%s merge summary not posted (%s)" % (AUTO_MERGE_PREFIX, pr, exc.status))
+                _append(env.get("GITHUB_STEP_SUMMARY"), "\n#### PR #%s\n\n%s\n" % (pr, summary))
+        rows.append((pr, head[:12] or "-", "L%d" % verdict["tier"], label_note, result))
+    lines = ["| PR | head | tier | labels | result |", "|---|---|---|---|---|"]
+    lines += ["| #%s | `%s` | %s | `%s` | `%s` |" % row for row in rows]
+    _append(env.get("GITHUB_STEP_SUMMARY"), "\n".join(lines) + "\n")
+    for row in rows:
+        print("%s: pr=%s head=%s tier=%s labels=%s result=%s" % ((AUTO_MERGE_PREFIX,) + row))
+    print(
+        "%s: evaluated=%d merged=%d dropped_prs=%d read_errors=%d label_warnings=%d dry_run=%s merge=%s"
+        % (AUTO_MERGE_PREFIX, len(rows), merged, dropped, errors, warnings,
+           "true" if dry_run else "false", "true" if do_merge else "false")
+    )
+    return 1 if errors else 0
+
+
 def cmd_verify(args, env):
     with open(args.body, "rb") as fh:
         body = fh.read()
@@ -424,10 +603,11 @@ def main(argv=None, env=None, http=None, clock=None):
     sub.add_parser("sweep-plan").add_argument("--out", required=True)
     sub.add_parser("sweep-deliver").add_argument("--in", dest="infile", required=True)
     sub.add_parser("dependabot-merge").add_argument("--pr", type=int, default=None)
+    sub.add_parser("auto-merge").add_argument("--pr", type=int, default=None)
     args = parser.parse_args(argv)
     if args.cmd == "verify" and args.envelope and (args.timestamp is not None or args.signature is not None):
         parser.error("--envelope carries its own timestamp and signature")
-    if args.cmd == "dependabot-merge" and args.pr is not None and args.pr <= 0:
+    if args.cmd in ("dependabot-merge", "auto-merge") and args.pr is not None and args.pr <= 0:
         parser.error("--pr must be a positive pull request number")
     env = os.environ if env is None else env
     if args.cmd == "verify":
@@ -442,6 +622,8 @@ def main(argv=None, env=None, http=None, clock=None):
             return cmd_sweep_deliver(args, env, http)
         if args.cmd == "dependabot-merge":
             return cmd_dependabot_merge(args, env, http)
+        if args.cmd == "auto-merge":
+            return cmd_auto_merge(args, env, http)
         return cmd_deliver(args, env, http)
     except ApiError as exc:
         print("review-loop: GitHub API read failed: %s" % exc)
@@ -450,7 +632,11 @@ def main(argv=None, env=None, http=None, clock=None):
         print("review-loop-sweep: bad configuration: %s" % exc)
         return 2
     except dependabot_merge.ConfigError as exc:
-        print("%s: bad configuration: %s" % (DEPENDABOT_PREFIX, exc))
+        prefix = AUTO_MERGE_PREFIX if args.cmd == "auto-merge" else DEPENDABOT_PREFIX
+        print("%s: bad configuration: %s" % (prefix, exc))
+        return 2
+    except auto_merge.ConfigError as exc:
+        print("%s: bad configuration: %s" % (AUTO_MERGE_PREFIX, exc))
         return 2
 
 

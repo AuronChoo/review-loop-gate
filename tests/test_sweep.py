@@ -653,8 +653,13 @@ class Publishable(unittest.TestCase):
         "ops/review-loop-gate/review_loop_gate/dependabot_merge.py",
         "ops/review-loop-gate/review_loop_gate/github_facts.py",
         "ops/review-loop-gate/review_loop_gate/model.py",
+        "ops/review-loop-gate/review_loop_gate/auto_merge.py",
+        "ops/review-loop-gate/review_loop_gate/risk_paths.py",
+        "ops/review-loop-gate/review_loop_gate/path_rules.json",
     ]
     FILES = RUNTIME + [
+        "examples/auto-merge-caller.yml",
+        ".github/workflows/review-loop-auto-merge.yml",
         "examples/dependabot-merge-caller.yml",
         ".github/workflows/review-loop-sweep.yml",
         "examples/sweep-caller.yml",

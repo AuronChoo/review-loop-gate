@@ -8,9 +8,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 WF = ROOT / ".github" / "workflows"
 SECRETS = ("REVIEW_LOOP_WEBHOOK", "REVIEW_LOOP_WEBHOOK_KEY", "REVIEW_LOOP_SIGNING_KEY")
 SECRET_LINE = re.compile(r"^\s+([A-Z_]+): \$\{\{ secrets\.([A-Z_]+) \}\}$", re.M)
-REUSABLE = ("review-loop-gate.yml", "review-loop-sweep.yml", "review-loop-dependabot-merge.yml")
+REUSABLE = ("review-loop-gate.yml", "review-loop-sweep.yml", "review-loop-dependabot-merge.yml", "review-loop-auto-merge.yml")
 # Example caller -> the secrets that it must pass, in order. The Dependabot merge takes none.
-EXAMPLES = {"caller.yml": SECRETS, "sweep-caller.yml": SECRETS, "dependabot-merge-caller.yml": ()}
+EXAMPLES = {"caller.yml": SECRETS, "sweep-caller.yml": SECRETS, "dependabot-merge-caller.yml": (), "auto-merge-caller.yml": ()}
 # Every way to read a secret in an expression: secrets.NAME, secrets['NAME'], secrets[...], secrets.*
 SECRET_READ = re.compile(r"\bsecrets(?:\.([A-Za-z_*][A-Za-z0-9_]*)|\s*\[)")
 TEST_COMMAND = "python3 -I -S -B -m unittest discover -s tests -p 'test_*.py'"
@@ -101,6 +101,15 @@ class ReusableWorkflowTests(unittest.TestCase):
         text = read(WF / "review-loop-dependabot-merge.yml")
         self.assertEqual(SECRET_READ.findall(text), [])
         self.assertNotRegex(text, r"(?m)^    secrets:")
+
+    def test_auto_merge_takes_no_secret(self):
+        text = read(WF / "review-loop-auto-merge.yml")
+        self.assertEqual(SECRET_READ.findall(text), [])
+        self.assertNotRegex(text, r"(?m)^    secrets:")
+
+    def test_own_workflows_defaults_agree(self):
+        for name in REUSABLE:
+            self.assertIn("default: Review Loop,Review Loop Sweep,Dependabot Merge,Auto Merge\n", read(WF / name), name)
 
     def test_no_reusable_workflow_prints_a_secret_value(self):
         for name in REUSABLE:

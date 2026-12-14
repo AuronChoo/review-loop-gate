@@ -12,7 +12,7 @@ silent), "escalate" (the human approver; only the round cap and approval tiers g
 import hashlib
 import re
 
-from . import model
+from . import model, risk_paths
 from .dependabot_merge import is_dependabot
 from .marker import FULL_SHA_RE, sha_eq
 
@@ -162,7 +162,9 @@ def parse_thresholds(value):
 
 
 class Config(object):
-    def __init__(self, owner, cc=(), supervisor="", approval_tiers="L2,L3", default_tier="L2", thresholds=""):
+    def __init__(
+        self, owner, cc=(), supervisor="", approval_tiers="L2,L3", default_tier="L2", thresholds="", l3_paths=""
+    ):
         cc = list(cc or ())
         if not _slug(owner) or not all(_slug(c) for c in cc):
             raise ConfigError("owner and cc must be slugs")
@@ -174,11 +176,18 @@ class Config(object):
         self.approval_tiers = parse_tiers(approval_tiers)
         self.default_tier = parse_tier(default_tier)
         self.t = parse_thresholds(thresholds)
+        try:
+            self.rules = risk_paths.ruleset(l3_paths)
+        except risk_paths.ConfigError as exc:
+            raise ConfigError(str(exc)) from None
 
 
-def tier_of(facts, default_tier):
+def tier_of(facts, default_tier, rules=None):
     """A 'risk:Lx' label sets the tier (lower included); a 'risk_tier: Lx' body line can only raise it;
-    any workflow file makes it L3. Without a label the caller's default_tier is the base."""
+    any file (or the previous name of a renamed file) that hits an L3 path rule (risk_paths,
+    path_rules.json: workflows, gate rules, migrations, public API / auth contracts, deploy, IaC,
+    secrets, billing, firmware, plus the caller's l3_paths) makes it L3. Without a label the caller's
+    default_tier is the base."""
     labels = []
     for name in facts.get("labels") or []:
         m = _LABEL_TIER_RE.match(name) if isinstance(name, str) else None
@@ -188,7 +197,7 @@ def tier_of(facts, default_tier):
     body = facts.get("body")
     if isinstance(body, str):
         tiers.extend(int(m.group(1)) for m in _BODY_TIER_RE.finditer(body))
-    if any(isinstance(f, str) and f.startswith(".github/workflows/") for f in facts.get("files") or []):
+    if risk_paths.classify(risk_paths.changed_paths(facts), rules)["l3"]:
         tiers.append(3)
     return max(tiers)
 

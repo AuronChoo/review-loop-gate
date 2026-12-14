@@ -331,4 +331,7 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None):
     facts["p1_open"] = p1_open(review_comments, reviews, head, threads)
     files = paged(api_get, "/repos/%s/pulls/%d/files" % (repo, pr))
     facts["files"] = [f.get("filename") for f in files if isinstance(f, dict)]
+    facts["previous_files"] = [
+        f.get("previous_filename") for f in files if isinstance(f, dict) and isinstance(f.get("previous_filename"), str)
+    ]
     return facts

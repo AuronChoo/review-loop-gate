@@ -1,0 +1,614 @@
+"""Auto-merge for ordinary PRs: tier boundaries, preconditions, labels (missing ones too), end to end."""
+
+import contextlib
+import io
+import json
+import os
+import pathlib
+import re
+import sys
+import tempfile
+import unittest
+import urllib.parse
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "ops" / "review-loop-gate"))
+
+import run_gate  # noqa: E402
+from review_loop_gate import auto_merge as am  # noqa: E402
+from review_loop_gate import github_facts, model  # noqa: E402
+
+HEAD = "d" * 40
+OLD = "e" * 40
+REPO = "acme/widgets"
+CODEX = "chatgpt-codex-connector[bot]"
+HUMAN = {"login": "alice", "type": "User"}
+BOT = {"login": "dependabot[bot]", "type": "Bot"}
+TOKEN = "tok-not-a-real-token-0123456789"
+
+
+def marker_body(sha=HEAD, status="completed", unresolved=False):
+    state = {"commit_sha": sha, "status": status}
+    if status == "completed":
+        state.update(has_any_findings=unresolved, has_unresolved_findings=unresolved)
+    return "<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 %s -->\n" % json.dumps(
+        {"code_review": state}
+    )
+
+
+def facts(**kw):
+    f = {
+        "repo": REPO,
+        "pr": 9,
+        "author": dict(HUMAN),
+        "pr_state": "open",
+        "from_fork": False,
+        "draft": False,
+        "head_sha": HEAD,
+        "base_ref": "main",
+        "default_branch": "main",
+        "mergeable": True,
+        "comments": [{"actor": CODEX, "body": marker_body()}],
+        "reviewed": [HEAD],
+        "ci": model.CI_GREEN,
+        "p1_open": 0,
+        "labels": [],
+        "body": "Refactor the cart module.",
+        "files": ["src/cart.py", "tests/test_cart.py"],
+        "previous_files": [],
+    }
+    f.update(kw)
+    return f
+
+
+CFG = am.Config()
+
+
+def verdict(f, cfg=CFG):
+    return am.evaluate(f, cfg)
+
+
+def reason(f, cfg=CFG):
+    return verdict(f, cfg)["reason"]
+
+
+class TierBoundaries(unittest.TestCase):
+    def test_ordinary_l2_merges(self):
+        v = verdict(facts())
+        self.assertEqual((v["decision"], v["tier"], v["reason"]), ("merge", 2, am.READY))
+        self.assertEqual(v["labels"], (["auto-merge"], []))
+
+    def test_l0_and_l1_merge(self):
+        for label, tier in (("risk:L0", 0), ("risk:L1", 1)):
+            v = verdict(facts(labels=[label]))
+            self.assertEqual((v["decision"], v["tier"]), ("merge", tier), label)
+
+    def test_l2_label_and_body_line_still_merge(self):
+        self.assertEqual(verdict(facts(labels=["risk:L2"]))["decision"], "merge")
+        self.assertEqual(verdict(facts(body="risk_tier: L2"))["decision"], "merge")
+
+    def test_l3_by_label_body_default_or_path_never_merges(self):
+        cases = [
+            facts(labels=["risk:L3"]),
+            facts(body="risk_tier: L3\nrest"),
+            facts(files=[".github/workflows/ci.yml"]),
+            facts(files=["db/migrations/0004.sql"]),
+            facts(files=["src/a.py"], previous_files=["migrations/a.py"]),
+            facts(files=["src/a.py", "docs/b.md", "terraform/main.tf"]),
+        ]
+        for f in cases:
+            v = verdict(f)
+            self.assertEqual((v["decision"], v["tier"]), ("skip", 3), f)
+            self.assertIn("tier_l3", v["reasons"])
+            self.assertEqual(v["labels"][0][-1], "needs-approval", f)
+            self.assertNotIn("auto-merge", v["labels"][0])
+        self.assertEqual(verdict(facts(), am.Config(default_tier="L3"))["tier"], 3)
+
+    def test_label_cannot_lower_a_path_l3(self):
+        v = verdict(facts(labels=["risk:L0"], files=["migrations/1.sql"]))
+        self.assertEqual((v["decision"], v["tier"]), ("skip", 3))
+
+    def test_caller_l3_paths(self):
+        cfg = am.Config(l3_paths="services/payments/")
+        self.assertEqual(reason(facts(files=["services/payments/x.py"]), cfg), "tier_l3")
+        self.assertEqual(reason(facts(files=["services/search/x.py"]), cfg), am.READY)
+
+    def test_infra_only_path_is_not_l3(self):
+        v = verdict(facts(files=["Dockerfile", "src/a.py"]))
+        self.assertEqual((v["decision"], v["tier"]), ("merge", 2))
+        self.assertEqual(v["labels"], (["infra", "auto-merge"], []))
+
+    def test_workflow_change_gets_all_l3_labels(self):
+        v = verdict(facts(files=[".github/workflows/ci.yml"]))
+        self.assertEqual(v["labels"], (["infra", "needs-approval"], []))
+
+
+class Preconditions(unittest.TestCase):
+    def test_ci_must_be_green(self):
+        for ci, why in ((model.CI_RED, "ci_red"), (model.CI_PENDING, "ci_pending"), (model.CI_UNKNOWN, "ci_unknown"),
+                        (model.CI_NONE, "ci_none"), (None, "ci_not_green"), ("weird", "ci_not_green")):
+            self.assertEqual(reason(facts(ci=ci)), why, ci)
+
+    def test_unresolved_p1_blocks(self):
+        self.assertEqual(reason(facts(p1_open=1)), "unresolved_p1")
+        for bad in (None, -1, True, "0"):
+            self.assertEqual(reason(facts(p1_open=bad)), "p1_unknown", bad)
+
+    def test_open_decision_items_block(self):
+        for body in ("- [ ] decide the cache size", "Notes\n* [ ] pick one", "1. [ ] approve", "> - [ ] quoted"):
+            v = verdict(facts(body=body))
+            self.assertEqual(v["reason"], "open_decision_items", body)
+            self.assertEqual(v["open_items"], 1)
+
+    def test_closed_items_comments_and_code_do_not_block(self):
+        for body in ("- [x] done", "- [X] done", "<!-- - [ ] template hint -->", "```\n- [ ] in code\n```", "- [] not a box", ""):
+            self.assertEqual(reason(facts(body=body)), am.READY, body)
+        self.assertEqual(am.open_decision_items(None), 0)
+
+    def test_crlf_bodies(self):
+        self.assertEqual(am.open_decision_items("Plan\r\n- [ ] pick\r\n- [x] done\r\n"), 1)
+        self.assertEqual(am.open_decision_items("```\r\n- [ ] code\r\n```\r\nok"), 0)
+
+    def test_hold_and_approval_labels_block(self):
+        for label in ("do-not-merge", "Needs-Decision", "blocked", "hold", "WIP"):
+            self.assertEqual(reason(facts(labels=[label])), "hold_label", label)
+        v = verdict(facts(labels=["needs-approval", "auto-merge"]))
+        self.assertEqual(v["reason"], "approval_label")
+        self.assertEqual(v["labels"], ([], ["auto-merge"]))
+        self.assertEqual(reason(facts(labels=["blocked"]), am.Config(hold_labels="")), am.READY)
+
+    def test_auto_merge_label_alone_proves_nothing(self):
+        v = verdict(facts(labels=["auto-merge"], files=["migrations/1.sql"]))
+        self.assertEqual(v["reason"], "tier_l3")
+        self.assertEqual(v["labels"], (["needs-approval"], ["auto-merge"]))
+
+    def test_codex_review_required_on_head(self):
+        self.assertEqual(reason(facts(comments=[])), "no_codex_review")
+        self.assertEqual(reason(facts(comments=[{"actor": "alice", "body": marker_body()}])), "no_codex_review")
+        two = [{"actor": CODEX, "body": marker_body()}] * 2
+        self.assertEqual(reason(facts(comments=two)), "ambiguous_marker")
+        self.assertEqual(reason(facts(comments=[{"actor": CODEX, "body": marker_body(sha=OLD)}])), "codex_review_stale_head")
+        self.assertEqual(reason(facts(comments=[{"actor": CODEX, "body": marker_body(status="in_progress")}])), "codex_review_in_progress")
+
+    def test_block_on_any(self):
+        f = facts(comments=[{"actor": CODEX, "body": marker_body(unresolved=True)}])
+        self.assertEqual(reason(f), am.READY)
+        self.assertEqual(reason(f, am.Config(block_on="any")), "unresolved_findings")
+
+    def test_round_cap(self):
+        many = ["%040x" % i for i in range(1, 5)]
+        self.assertEqual(reason(facts(reviewed=many)), "over_round_cap")
+        self.assertEqual(reason(facts(reviewed=many[:3])), am.READY)
+        self.assertEqual(reason(facts(reviewed=many[:2], labels=["risk:L0"])), "over_round_cap")
+
+    def test_state_checks(self):
+        cases = {
+            "pr_not_open": dict(pr_state="closed"),
+            "pr_from_fork": dict(from_fork=True),
+            "pr_draft": dict(draft=True),
+            "head_sha_not_full": dict(head_sha="abc"),
+            "base_not_default_branch": dict(base_ref="release"),
+            "dependabot_pr": dict(author=dict(BOT)),
+            "files_unknown": dict(files=None),
+            "merge_conflict": dict(mergeable=False),
+            "mergeability_unknown": dict(mergeable=None),
+        }
+        for why, over in cases.items():
+            self.assertEqual(reason(facts(**over)), why, over)
+
+    def test_every_reason_is_declared_and_all_are_listed(self):
+        f = facts(ci=model.CI_RED, p1_open=2, body="- [ ] x", labels=["hold"], mergeable=False)
+        v = verdict(f)
+        self.assertEqual(v["reasons"], ["hold_label", "open_decision_items", "ci_red", "unresolved_p1", "merge_conflict"])
+        for r in v["reasons"]:
+            self.assertIn(r, am.REASONS)
+
+    def test_garbage_facts_do_not_raise(self):
+        self.assertEqual(am.evaluate(None, CFG)["decision"], "skip")
+
+
+class LabelPlan(unittest.TestCase):
+    def test_existing_labels_are_not_re_added(self):
+        v = verdict(facts(labels=["Auto-Merge"]))
+        self.assertEqual(v["labels"], ([], []))
+        v = verdict(facts(labels=["infra", "needs-approval"], files=[".github/workflows/x.yml"]))
+        self.assertEqual(v["labels"], ([], []))
+
+    def test_approval_label_is_never_removed(self):
+        v = verdict(facts(labels=["needs-approval"]))
+        self.assertNotIn("needs-approval", v["labels"][1])
+        self.assertEqual(v["labels"], ([], []))
+
+    def test_custom_names(self):
+        cfg = am.Config(auto_merge_label="lane:auto", approval_label="needs-owner-approval", infra_label="area:infra")
+        self.assertEqual(verdict(facts(files=["migrations/x.sql", "Dockerfile"]), cfg)["labels"],
+                         (["area:infra", "needs-owner-approval"], []))
+
+    def test_config_validation(self):
+        for kw in (dict(default_tier="L4"), dict(auto_merge_label="bad\nname"), dict(approval_label="auto-merge"),
+                   dict(hold_labels="ok,bad\tname"), dict(hold_labels="auto-merge"), dict(block_on="all"),
+                   dict(l3_paths="../x")):
+            with self.assertRaises(am.ConfigError, msg=kw):
+                am.Config(**kw)
+
+
+# ---------------------------------------------------------------- end to end, against a fake GitHub
+
+
+def pr_payload(n, head=HEAD, user=None, labels=(), body="", draft=False):
+    return {
+        "number": n,
+        "state": "open",
+        "draft": draft,
+        "merged": False,
+        "mergeable": True,
+        "user": user or dict(HUMAN),
+        "title": "Change",
+        "head": {"sha": head, "ref": "feature", "repo": {"full_name": REPO}},
+        "base": {"ref": "main", "repo": {"full_name": REPO, "default_branch": "main"}},
+        "merge_commit_sha": None,
+        "updated_at": "2026-01-01T00:00:00Z",
+        "created_at": "2026-01-01T00:00:00Z",
+        "labels": [{"name": l} for l in labels],
+        "body": body,
+    }
+
+
+class FakeGitHub(object):
+    def __init__(self, existing_labels=("auto-merge", "needs-approval", "infra")):
+        self.calls, self.puts, self.posts, self.deletes = [], [], [], []
+        self.routes, self.listing, self.fail = {}, [], {}
+        self.labels = set(existing_labels)
+        self.label_create_code = 201
+        self.put_code = 200
+
+    def add_pr(self, n, files, previous=None, **kw):
+        pr = pr_payload(n, **kw)
+        head = pr["head"]["sha"]
+        self.listing.append(pr)
+        file_items = [{"filename": f} for f in files]
+        for item, prev in zip(file_items, previous or []):
+            if prev:
+                item["previous_filename"] = prev
+        self.routes.update(
+            {
+                "/repos/%s/pulls/%d" % (REPO, n): pr,
+                "/repos/%s/issues/%d/comments" % (REPO, n): [{"user": {"login": CODEX}, "body": marker_body(head)}],
+                "/repos/%s/commits/%s/check-runs" % (REPO, head): {
+                    "check_runs": [
+                        {"id": 1, "name": "test", "status": "completed", "conclusion": "success", "started_at": "2026-01-01T00:00:00Z"},
+                        {"id": 2, "name": "Auto Merge / review-loop-auto-merge", "status": "in_progress", "conclusion": None},
+                    ]
+                },
+                "/repos/%s/commits/%s/status" % (REPO, head): {"statuses": []},
+                "/repos/%s/commits/%s/statuses" % (REPO, head): [],
+                "/repos/%s/pulls/%d/commits" % (REPO, n): [{"sha": head, "author": {"login": "alice"}, "committer": {"login": "alice"}, "commit": {"committer": {"date": "2026-01-01T00:00:00Z"}}}],
+                "/repos/%s/pulls/%d/reviews" % (REPO, n): [],
+                "/repos/%s/pulls/%d/comments" % (REPO, n): [],
+                "/repos/%s/pulls/%d/files" % (REPO, n): file_items,
+            }
+        )
+        return pr
+
+    def labels_on(self, n):
+        return [l["name"] for l in self.routes["/repos/%s/pulls/%d" % (REPO, n)]["labels"]]
+
+    def __call__(self, method, url, headers, body=None):
+        parts = urllib.parse.urlsplit(url)
+        assert (parts.scheme, parts.netloc) == ("https", "api.github.com"), url
+        path = parts.path + ("?" + parts.query if parts.query else "")
+        self.calls.append((method, path))
+        base = path.split("&")[0] if "state=open" in path else path.split("?")[0]
+        if (method, base) in self.fail:
+            return self.fail[(method, base)], b""
+        data = json.loads(body.decode("utf-8")) if body else None
+        if method == "POST" and path == "/graphql":
+            page = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}
+            return 200, json.dumps(page).encode("utf-8")
+        m = re.match(r"\A/repos/%s/labels/(.+)\Z" % re.escape(REPO), base)
+        if method == "GET" and m:
+            name = urllib.parse.unquote(m.group(1))
+            return (200, json.dumps({"name": name}).encode()) if name in self.labels else (404, b"")
+        if method == "POST" and base == "/repos/%s/labels" % REPO:
+            self.posts.append(("create", data))
+            if self.label_create_code == 201:
+                self.labels.add(data["name"])
+            return self.label_create_code, b"{}"
+        m = re.match(r"\A/repos/%s/issues/([0-9]+)/labels\Z" % re.escape(REPO), base)
+        if method == "POST" and m:
+            n = int(m.group(1))
+            self.posts.append(("label", n, data))
+            for name in data["labels"]:
+                assert name in self.labels, "a label must exist before it is added"
+                self.routes["/repos/%s/pulls/%d" % (REPO, n)]["labels"].append({"name": name})
+            return 200, b"[]"
+        m = re.match(r"\A/repos/%s/issues/([0-9]+)/labels/(.+)\Z" % re.escape(REPO), base)
+        if method == "DELETE" and m:
+            n, name = int(m.group(1)), urllib.parse.unquote(m.group(2))
+            self.deletes.append((n, name))
+            pr = self.routes["/repos/%s/pulls/%d" % (REPO, n)]
+            pr["labels"] = [l for l in pr["labels"] if l["name"] != name]
+            return 200, b"[]"
+        m = re.match(r"\A/repos/%s/issues/([0-9]+)/comments\Z" % re.escape(REPO), base)
+        if method == "POST" and m:
+            self.posts.append(("comment", int(m.group(1)), data))
+            return 201, b"{}"
+        if method == "PUT":
+            m = re.match(r"\A/repos/%s/pulls/([0-9]+)/merge\Z" % re.escape(REPO), path)
+            assert m, path
+            self.puts.append((int(m.group(1)), data))
+            code = self.put_code
+            return code, (json.dumps({"merged": True, "sha": "f" * 40}).encode("utf-8") if code == 200 else b"")
+        assert method == "GET", (method, path)
+        if base == "/repos/%s/pulls?state=open" % REPO:
+            data = self.listing
+        elif base in self.routes:
+            data = self.routes[base]
+        else:
+            return 404, b""
+        page = re.search(r"[?&]page=([0-9]+)", path)
+        if page and page.group(1) != "1":
+            data = [] if isinstance(data, list) else {k: ([] if isinstance(v, list) else v) for k, v in data.items()}
+        return 200, json.dumps(data).encode("utf-8")
+
+    def comments(self):
+        return [p for p in self.posts if p[0] == "comment"]
+
+
+def env(**kw):
+    e = {"GITHUB_REPOSITORY": REPO, "GH_TOKEN": TOKEN,
+         "REVIEW_LOOP_OWN_WORKFLOWS": "Review Loop,Review Loop Sweep,Dependabot Merge,Auto Merge"}
+    e.update(kw)
+    return e
+
+
+class EndToEnd(unittest.TestCase):
+    def setUp(self):
+        self.gh = FakeGitHub()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.summary = os.path.join(self.tmp.name, "summary.md")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_it(self, argv=(), **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = run_gate.main(["auto-merge"] + list(argv), env=env(GITHUB_STEP_SUMMARY=self.summary, **kw), http=self.gh)
+        self.out = out.getvalue()
+        return rc
+
+    def result(self, n):
+        line = [l for l in self.out.splitlines() if " pr=%d head=" % n in l]
+        self.assertEqual(len(line), 1, self.out)
+        return line[0].rsplit("result=", 1)[1]
+
+    def test_field_test_l2_labeled_and_merged_l3_labeled_and_blocked(self):
+        """The done_when field test: one ordinary L2 PR, one workflow PR, one migration PR."""
+        self.gh.add_pr(1, ["src/cart.py", "tests/test_cart.py"])
+        self.gh.add_pr(2, [".github/workflows/ci.yml"], head=OLD)
+        self.gh.add_pr(3, ["src/x.py", "migrations/0005_add.sql"], head="1" * 40)
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.gh.labels_on(1), ["auto-merge"])
+        self.assertEqual(self.gh.labels_on(2), ["infra", "needs-approval"])
+        self.assertEqual(self.gh.labels_on(3), ["needs-approval"])
+        self.assertEqual(self.result(1), "merged")
+        self.assertEqual(self.result(2), "skip:tier_l3")
+        self.assertEqual(self.result(3), "skip:tier_l3")
+        self.assertEqual([p[0] for p in self.gh.puts], [1])
+        self.assertEqual(self.gh.puts[0][1], {"sha": HEAD, "merge_method": "squash"})
+        self.assertIn("tier=L3", [l for l in self.out.splitlines() if " pr=2 head=" in l][0])
+        self.assertIn("path db_migration (L3): migrations/0005_add.sql", self.out)
+
+    def test_post_merge_summary(self):
+        self.gh.add_pr(1, ["src/cart.py", "Dockerfile"])
+        self.assertEqual(self.run_it(), 0)
+        (comment,) = self.gh.comments()
+        text = comment[2]["body"]
+        self.assertTrue(text.startswith(am.SUMMARY_MARKER))
+        self.assertIn("tier L2", text)
+        self.assertIn("`%s`" % HEAD[:12], text)
+        self.assertIn("`%s`" % ("f" * 12), text)
+        self.assertIn("unresolved Codex P1: 0", text)
+        self.assertIn("infra: Dockerfile", text)
+        self.assertNotIn(TOKEN, text)
+        with open(self.summary, encoding="utf-8") as fh:
+            self.assertIn(am.SUMMARY_MARKER, fh.read())
+
+    def test_no_summary_when_not_merged(self):
+        self.gh.add_pr(1, ["src/a.py"])
+        self.gh.put_code = 405
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.result(1), "merge_failed:405")
+        self.assertEqual(self.gh.comments(), [])
+
+    def test_missing_label_is_created(self):
+        self.gh.labels = set()
+        self.gh.add_pr(1, ["src/a.py"])
+        self.assertEqual(self.run_it(), 0)
+        creates = [p[1] for p in self.gh.posts if p[0] == "create"]
+        self.assertEqual([c["name"] for c in creates], ["auto-merge"])
+        self.assertRegex(creates[0]["color"], r"\A[0-9a-f]{6}\Z")
+        self.assertEqual(self.gh.labels_on(1), ["auto-merge"])
+        self.assertIn("created label 'auto-merge'", self.out)
+
+    def test_missing_label_that_cannot_be_created_warns_and_l3_still_blocks(self):
+        self.gh.labels = set()
+        self.gh.label_create_code = 403
+        self.gh.add_pr(2, [".github/workflows/ci.yml"])
+        self.gh.add_pr(1, ["src/a.py"], head=OLD)
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.gh.labels_on(2), [])
+        self.assertEqual(self.result(2), "skip:tier_l3")
+        self.assertEqual(self.result(1), "merged")
+        self.assertEqual([p[0] for p in self.gh.puts], [1])
+        self.assertIn("warning: label 'needs-approval' is missing and could not be created (403); not applied", self.out)
+        self.assertIn("label_warnings=3", self.out)
+        # one creation attempt per label per run, not per PR
+        self.assertEqual(sum(1 for p in self.gh.posts if p[0] == "create"), 3)
+
+    def test_create_labels_off_warns(self):
+        self.gh.labels = set()
+        self.gh.add_pr(1, ["src/a.py"])
+        self.assertEqual(self.run_it(REVIEW_LOOP_CREATE_LABELS="false"), 0)
+        self.assertIn("does not exist in acme/widgets and create_labels is off", self.out)
+        self.assertEqual([p for p in self.gh.posts if p[0] in ("create", "label")], [])
+        self.assertEqual(self.result(1), "merged")
+
+    def test_label_create_race_422_counts_as_existing(self):
+        self.gh.labels = set()
+        self.gh.label_create_code = 422
+        self.gh.add_pr(1, ["src/a.py"])
+        orig = self.gh.__call__
+
+        def racing(method, url, headers, body=None):
+            code, raw = orig(method, url, headers, body)
+            if method == "POST" and url.endswith("/repos/%s/labels" % REPO):
+                self.gh.labels.add(json.loads(body)["name"])
+            return code, raw
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_gate.main(["auto-merge"], env=env(), http=racing), 0)
+        self.assertEqual(self.gh.labels_on(1), ["auto-merge"])
+
+    def test_label_read_and_write_errors_never_fail_the_job(self):
+        self.gh.add_pr(1, ["src/a.py"])
+        self.gh.fail[("POST", "/repos/%s/issues/1/labels" % REPO)] = 403
+        self.assertEqual(self.run_it(), 0)
+        self.assertIn("warning: pr=1 label 'auto-merge' not added (403)", self.out)
+        self.gh.fail = {("GET", "/repos/%s/labels/auto-merge" % REPO): 500}
+        self.gh.add_pr(4, ["src/b.py"], head="4" * 40)
+        self.assertEqual(self.run_it(["--pr", "4"]), 0)
+        self.assertIn("label 'auto-merge' could not be read (500)", self.out)
+
+    def test_stale_auto_merge_label_removed_when_pr_becomes_l3(self):
+        self.gh.add_pr(1, ["src/a.py", "migrations/1.sql"], labels=["auto-merge"])
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.gh.deletes, [(1, "auto-merge")])
+        self.assertEqual(self.gh.labels_on(1), ["needs-approval"])
+
+    def test_rename_out_of_migrations_is_l3(self):
+        self.gh.add_pr(1, ["archive/1.sql"], previous=["migrations/1.sql"])
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.result(1), "skip:tier_l3")
+
+    def test_draft_is_labeled_not_merged(self):
+        self.gh.add_pr(1, [".github/workflows/ci.yml"], draft=True)
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.gh.labels_on(1), ["infra", "needs-approval"])
+        self.assertEqual(self.result(1), "skip:pr_draft")
+
+    def test_preconditions_end_to_end(self):
+        self.gh.add_pr(1, ["src/a.py"], body="- [ ] choose a default")
+        self.gh.add_pr(2, ["src/b.py"], head=OLD, labels=["do-not-merge"])
+        self.gh.add_pr(3, ["src/c.py"], head="3" * 40)
+        self.gh.routes["/repos/%s/commits/%s/check-runs" % (REPO, "3" * 40)]["check_runs"][0]["conclusion"] = "failure"
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.result(1), "skip:open_decision_items")
+        self.assertEqual(self.result(2), "skip:hold_label")
+        self.assertEqual(self.result(3), "skip:ci_red")
+        self.assertEqual(self.gh.puts, [])
+        self.assertEqual(self.gh.labels_on(1), ["auto-merge"])
+
+    def test_unresolved_p1_thread_blocks(self):
+        self.gh.add_pr(1, ["src/a.py"])
+        self.gh.routes["/repos/%s/pulls/1/reviews" % REPO] = [{"user": {"login": CODEX}, "commit_id": HEAD, "body": "![P1 Badge](x)"}]
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.result(1), "skip:unresolved_p1")
+
+    def test_dry_run_writes_nothing(self):
+        self.gh.labels = set()
+        self.gh.add_pr(1, ["src/a.py"])
+        self.assertEqual(self.run_it(REVIEW_LOOP_DRY_RUN="true"), 0)
+        self.assertEqual(self.result(1), "dry_run_would_merge")
+        self.assertEqual([c for c in self.gh.calls if c[0] != "GET" and c[1] != "/graphql"], [])
+        self.assertIn("labels=+auto-merge -none", self.out)
+
+    def test_merge_off_labels_only(self):
+        self.gh.add_pr(1, ["src/a.py"])
+        self.assertEqual(self.run_it(REVIEW_LOOP_MERGE="false"), 0)
+        self.assertEqual(self.result(1), "label_only_would_merge")
+        self.assertEqual(self.gh.puts, [])
+        self.assertEqual(self.gh.labels_on(1), ["auto-merge"])
+
+    def test_read_failure_is_exit_1_after_the_others(self):
+        self.gh.add_pr(1, ["src/a.py"])
+        self.gh.add_pr(2, ["src/b.py"], head=OLD)
+        self.gh.fail[("GET", "/repos/%s/pulls/1/files" % REPO)] = 502
+        self.assertEqual(self.run_it(), 1)
+        self.assertEqual(self.result(1), "read_failed")
+        self.assertEqual(self.result(2), "merged")
+
+    def test_single_pr_and_custom_labels(self):
+        self.gh.labels = set()
+        self.gh.add_pr(5, ["migrations/1.sql"])
+        self.assertEqual(self.run_it(["--pr", "5"], REVIEW_LOOP_APPROVAL_LABEL="needs-owner-approval"), 0)
+        self.assertEqual(self.gh.labels_on(5), ["needs-owner-approval"])
+
+    def test_caller_l3_paths_from_env(self):
+        self.gh.add_pr(1, ["tools/flasher/main.c"])
+        self.assertEqual(self.run_it(REVIEW_LOOP_L3_PATHS="tools/flasher/"), 0)
+        self.assertEqual(self.result(1), "skip:tier_l3")
+
+    def test_bad_config_exit_2_before_any_call(self):
+        for kw in (dict(REVIEW_LOOP_L3_PATHS="../x"), dict(REVIEW_LOOP_DEFAULT_TIER="L9"), dict(REVIEW_LOOP_MERGE_METHOD="ff"),
+                   dict(REVIEW_LOOP_BLOCK_ON="all")):
+            self.gh.calls = []
+            self.assertEqual(self.run_it(**kw), 2, kw)
+            self.assertEqual(self.gh.calls, [])
+            self.assertIn("review-loop-auto-merge: bad configuration", self.out)
+
+    def test_own_job_check_is_not_ci(self):
+        self.assertIn("review-loop-auto-merge", model.OWN_JOB_NAMES)
+        self.gh.add_pr(1, ["src/a.py"])
+        self.gh.routes["/repos/%s/commits/%s/check-runs" % (REPO, HEAD)]["check_runs"] = [
+            {"id": 2, "name": "Auto Merge / review-loop-auto-merge", "status": "in_progress", "conclusion": None}
+        ]
+        self.gh.routes["/repos/%s/actions/workflows" % REPO] = {"workflows": [{"name": "Auto Merge", "state": "active", "path": ".github/workflows/auto-merge.yml"}]}
+        self.assertEqual(self.run_it(), 0)
+        # only the review loop's own workflow exists: no CI, and no CI never auto-merges
+        self.assertEqual(self.result(1), "skip:ci_none")
+
+    def test_no_token_in_output(self):
+        self.gh.add_pr(1, ["src/a.py"])
+        self.run_it()
+        self.assertNotIn(TOKEN, self.out)
+
+
+class WorkflowFile(unittest.TestCase):
+    def text(self):
+        return (ROOT / ".github" / "workflows" / "review-loop-auto-merge.yml").read_text(encoding="utf-8")
+
+    def test_permissions_exact(self):
+        lines = self.text().splitlines()
+        self.assertIn("permissions: {}", lines)
+        start = lines.index("    permissions:")
+        perms = {}
+        for line in lines[start + 1:]:
+            if not line.startswith("      ") or not line.strip():
+                break
+            key, _sep, value = line.strip().partition(":")
+            perms[key] = value.strip()
+        self.assertEqual(
+            perms,
+            {"actions": "read", "checks": "read", "contents": "write", "issues": "write", "pull-requests": "write", "statuses": "read"},
+        )
+        self.assertIn("    name: review-loop-auto-merge", lines)
+        self.assertIn("      group: review-loop-auto-merge-${{ github.repository }}", lines)
+
+    def test_every_input_reaches_the_env_and_no_input_is_interpolated_in_run(self):
+        text = self.text()
+        run = text[text.index("        run: |\n          set -euo pipefail\n          args=(auto-merge)"):]
+        self.assertNotIn("${{", run)
+        for name in ("default_tier", "l3_paths", "infra_paths", "auto_merge_label", "approval_label", "infra_label",
+                     "hold_labels", "create_labels", "merge", "block_on", "merge_method", "own_workflows", "dry_run", "pr_number"):
+            self.assertIn(": ${{ inputs.%s }}" % name, text, name)
+
+    def test_caller_example_permissions_match(self):
+        text = (ROOT / "examples" / "auto-merge-caller.yml").read_text(encoding="utf-8")
+        self.assertIn("permissions: {actions: read, checks: read, contents: write, issues: write, pull-requests: write, statuses: read}", text)
+        self.assertIn("name: Auto Merge\n", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
