@@ -40,6 +40,7 @@ TYPES = {
     "ci_red_stale": (OWNER, REMIND),
     "ci_stuck": (OWNER, REMIND),
     "merge_conflict": (OWNER, REMIND),
+    "rebase_required": (OWNER, REMIND),
     "draft_idle": (OWNER, REMIND),
     "ready_unmerged": (OWNER, REMIND),
     "round_cap_p1": (ESCALATE, ONCE),
@@ -66,6 +67,10 @@ SUMMARY = {
     "ci_red_stale": "CI is still red on the live head",
     "ci_stuck": "CI has no final result on the live head",
     "merge_conflict": "the PR does not merge cleanly into its base",
+    "rebase_required": (
+        "the base branch changed files this PR also changes since the PR branched off; update the branch"
+        " from its base (rebase or merge the base in) and let the review loop run again on the new head"
+    ),
     "draft_idle": "draft PR with no activity",
     "ready_unmerged": "Codex done, no unresolved findings, CI green or absent; merge it or say why not",
     "round_cap_p1": "round cap reached and a Codex P1 is still unresolved; needs a human decision",
@@ -451,6 +456,16 @@ def _review_conclusion_unknown(f):
     return unresolved is not True and unresolved is not False
 
 
+def base_overlap_files(f):
+    """Files both the PR and its base changed since the PR branched off, when the head is behind its base;
+    [] when up to date, unknown (None facts) or without a shared file. Unknown never counts here; the
+    auto-merge job blocks on it instead (base_overlap_unknown)."""
+    behind, overlap = f.get("behind_by"), f.get("base_overlap")
+    if not _count(behind) or behind == 0 or not isinstance(overlap, list):
+        return []
+    return [p for p in overlap if isinstance(p, str)]
+
+
 def _review_candidates(f, now, cfg):
     t = cfg.t
     hour = 3600
@@ -525,6 +540,12 @@ def _review_candidates(f, now, cfg):
         if age >= t["conflict_hours"] * hour:
             out.append(("merge_conflict", age))
         return out
+    if base_overlap_files(f):
+        # Merges cleanly, but files it changes also changed on the base after it branched off: the review
+        # and CI saw an older version of them. Update the base and rerun the gate before landing.
+        if age >= t["conflict_hours"] * hour:
+            out.append(("rebase_required", age))
+        return out
     if age >= t["ready_hours"] * hour:
         # Dependabot PRs never wait for human approval (owner rule); dependabot-merge lands them.
         needs_approval = tier in cfg.approval_tiers and not is_dependabot(f.get("author"))
@@ -578,6 +599,10 @@ def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None, breaker
     text = SUMMARY[kind] + (" (%s)" % about if about else "")
     if breaker:
         text += " (%(name)s: %(value)d, threshold %(threshold)d)" % breaker
+    if kind == "rebase_required":
+        shared = base_overlap_files(f)
+        more = " and %d more" % (len(shared) - 5) if len(shared) > 5 else ""
+        text += " (behind by %d; shared files: %s%s)" % (f["behind_by"], ", ".join(shared[:5]), more)
     return {
         "schema": SCHEMA,
         "event_id": event_id(repo, f["pr"], head, kind, slot, attempt),
