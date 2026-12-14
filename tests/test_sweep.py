@@ -291,7 +291,10 @@ class EventShape(unittest.TestCase):
             self.assertIn(aud, (sweep.OWNER, sweep.SUPERVISOR, sweep.ESCALATE))
             self.assertIn(pol, (sweep.ONCE, sweep.REMIND))
         escalate = sorted(k for k, (a, _) in sweep.TYPES.items() if a == sweep.ESCALATE)
-        self.assertEqual(escalate, ["approval_needed", "over_round_cap", "round_cap_new_head", "round_cap_p1"])
+        self.assertEqual(escalate, [
+            "approval_needed", "breaker_fix_round_bloat", "breaker_line_bloat", "breaker_new_files",
+            "breaker_non_convergence", "over_round_cap", "round_cap_new_head", "round_cap_p1",
+        ])
 
 
 class FactsParsing(unittest.TestCase):
