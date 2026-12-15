@@ -1,9 +1,9 @@
 """Auto-merge decision and PR labels for ordinary (L0/L1/L2) pull requests. Pure, no I/O.
 
 Rule: a PR that is not L3 merges by itself when CI is green, no Codex P1 is unresolved, the PR has
-no open decision item, and the head is not behind its base on a file the base also changed since the PR
-branched off (base_state: update the base and rerun the gate first). An L3 PR (any L3 path hit, a risk:L3 label, a risk_tier: L3 body line, or an
-L3 default tier) is never merged here: it waits for a human. The tier comes from the PR's facts and
+no open decision item (body_items: the PR template's L0..L3 risk-tier boxes are not decision items), and the head is not behind its base on a file the base also changed since the PR
+branched off (base_state: update the base and rerun the gate first). An L3 PR (any L3 path hit, a risk:L3 label, a risk_tier: L3 body line, a checked
+"- [x] L3" risk-tier box, or an L3 default tier) is never merged here: it waits for a human. The tier comes from the PR's facts and
 the path rules (risk_paths), never from the labels this job writes, so a label that is missing,
 removed or added by hand can never let an L3 PR through.
 
@@ -19,9 +19,10 @@ Input is the facts dict of sweep_facts.gather_pr (github_facts.gather_facts plus
 body, files, previous_files, p1_open, reviewed).
 """
 
+import hashlib
 import re
 
-from . import model, risk_paths
+from . import body_items, model, risk_paths
 from .dependabot_merge import BLOCK_ON_ANY, BLOCK_ON_P1, is_dependabot, parse_block_on
 from .marker import CODEX_LOGIN, FULL_SHA_RE, MARKER, parse_review_state, sha_eq
 from .sweep import tier_of
@@ -78,10 +79,6 @@ REASONS = frozenset(
 
 ROUND_CAPS = {0: 1, 1: 2, 2: 3, 3: 3}
 
-# An unchecked task-list item ("- [ ] ...", "* [ ]", "1. [ ]"), outside HTML comments and code fences.
-_OPEN_ITEM_RE = re.compile(r"^[ \t>]*(?:[-*+]|[0-9]+[.)])[ \t]+\[ \][ \t]+\S", re.MULTILINE)
-_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_FENCE_RE = re.compile(r"^[ \t]*(```|~~~).*?^[ \t]*\1[^\n]*$", re.DOTALL | re.MULTILINE)
 
 
 class ConfigError(ValueError):
@@ -146,11 +143,9 @@ class Config(object):
 
 
 def open_decision_items(body):
-    """Unchecked task-list items in the PR body, ignoring HTML comments and fenced code."""
-    if not isinstance(body, str):
-        return 0
-    text = _FENCE_RE.sub("", _COMMENT_RE.sub("", body))
-    return len(_OPEN_ITEM_RE.findall(text))
+    """Unchecked task-list items in the PR body, ignoring HTML comments, fenced code and the
+    unchecked boxes of a risk-tier option group (the template's L0..L3 choice; body_items)."""
+    return len(body_items.open_items(body))
 
 
 def _label_names(facts):
@@ -228,7 +223,8 @@ def base_state(f):
 
 def evaluate(facts, cfg):
     """{"decision": "merge"|"skip", "reason": first failing reason or READY, "reasons": [...],
-    "tier": 0..3, "paths": classification, "labels": (add, remove), "open_items": n}"""
+    "tier": 0..3, "paths": classification, "labels": (add, remove), "open_items": n,
+    "open_item_list": [{"line", "text"}]}"""
     f = facts if isinstance(facts, dict) else {}
     reasons = []
     if f.get("pr_state") != "open":
@@ -259,7 +255,8 @@ def evaluate(facts, cfg):
         reasons.append("approval_label")
     if any(n.casefold() in cfg.hold_labels for n in labels_now):
         reasons.append("hold_label")
-    items = open_decision_items(f.get("body"))
+    item_list = body_items.open_items(f.get("body"))
+    items = len(item_list)
     if items:
         reasons.append("open_decision_items")
 
@@ -299,6 +296,7 @@ def evaluate(facts, cfg):
         "paths": cls,
         "labels": plan_labels(f, cfg, pr_tier, cls),
         "open_items": items,
+        "open_item_list": item_list,
         "rounds": _rounds(f.get("reviewed")),
     }
     if reasons:
@@ -337,3 +335,69 @@ def merge_summary(facts, verdict, merge_sha):
         "Revert with a new PR if this should not have landed.",
     ]
     return "\n".join(lines) + "\n"
+
+
+OPEN_ITEMS_PREFIX = "<!-- review-loop-open-items:v1 "
+_OPEN_ITEMS_MARKER_RE = re.compile(r"\A<!-- review-loop-open-items:v1 digest=([0-9a-f]{16}) -->")
+MAX_LISTED_ITEMS = 50
+MAX_ITEM_CHARS = 200
+
+
+def open_items_digest(items):
+    """16 hex chars over the items' line numbers and texts, in order."""
+    text = "\n".join("%d\t%s" % (i["line"], i["text"]) for i in items)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _quiet(text):
+    """Item text safe to echo: one line, bounded, no @mention that would ping, no raw HTML."""
+    text = " ".join(text.split())
+    if len(text) > MAX_ITEM_CHARS:
+        text = text[: MAX_ITEM_CHARS - 1] + "\u2026"
+    return text.replace("@", "@\u200b").replace("<", "&lt;")
+
+
+def open_items_comment(items):
+    """The comment listing a PR's open decision items. Its first line is the dedupe marker."""
+    lines = [
+        "%sdigest=%s -->" % (OPEN_ITEMS_PREFIX, open_items_digest(items)),
+        "**Review loop auto-merge: held by %d open decision item(s)** (`skip:open_decision_items`)." % len(items),
+        "",
+        "Unchecked task-list items in the PR description:",
+        "",
+    ]
+    for n, item in enumerate(items[:MAX_LISTED_ITEMS], 1):
+        lines.append("%d. line %d: %s" % (n, item["line"], _quiet(item["text"])))
+    if len(items) > MAX_LISTED_ITEMS:
+        lines.append("%d more not listed." % (len(items) - MAX_LISTED_ITEMS))
+    lines += [
+        "",
+        "Check each item (`- [x]`) or remove it once it is decided; this comment is edited in place when "
+        "the list changes. The L0..L3 risk-tier boxes of the PR template are not decision items.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def open_items_marker(body):
+    """The digest in a comment written by open_items_comment, else None."""
+    m = _OPEN_ITEMS_MARKER_RE.match(body) if isinstance(body, str) else None
+    return m.group(1) if m else None
+
+
+def plan_open_items_comment(facts, verdict):
+    """(action, body). action: "none" (no open item, or not held by them), "same" (the latest
+    marker comment already lists exactly these items) or "write" (post, or edit the marker comment).
+
+    Only comments by a Bot account count, so a person cannot suppress the notice by pasting a marker."""
+    items = verdict.get("open_item_list") or []
+    if "open_decision_items" not in (verdict.get("reasons") or []) or not items:
+        return "none", None
+    digest = None
+    for c in facts.get("comments") or []:
+        if isinstance(c, dict) and c.get("actor_type") == "Bot":
+            found = open_items_marker(c.get("body"))
+            if found:
+                digest = found
+    if digest == open_items_digest(items):
+        return "same", None
+    return "write", open_items_comment(items)
