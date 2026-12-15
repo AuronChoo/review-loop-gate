@@ -14,7 +14,7 @@ go there).
 import hashlib
 import re
 
-from . import model, risk_paths
+from . import body_items, model, risk_paths
 from .dependabot_merge import is_dependabot
 from .marker import FULL_SHA_RE, sha_eq
 
@@ -218,7 +218,8 @@ class Config(object):
 
 
 def tier_of(facts, default_tier, rules=None, allow=None):
-    """A 'risk:Lx' label sets the tier (lower included); a 'risk_tier: Lx' body line can only raise it;
+    """A 'risk:Lx' label sets the tier (lower included); a 'risk_tier: Lx' body line or a checked
+    risk-tier option box ('- [x] L3: ...', body_items) can only raise it (several: the highest);
     any file (or the previous name of a renamed file) that hits an L3 path rule (risk_paths,
     path_rules.json: workflows, gate rules, migrations, public API / auth contracts, deploy, IaC,
     secrets, billing, firmware, plus the caller's l3_paths) makes it L3. Without a label the caller's
@@ -240,6 +241,7 @@ def tier_of(facts, default_tier, rules=None, allow=None):
     body = facts.get("body")
     if isinstance(body, str):
         tiers.extend(int(m.group(1)) for m in _BODY_TIER_RE.finditer(body))
+        tiers.extend(body_items.checked_tiers(body))
     if risk_paths.classify(risk_paths.changed_paths(facts), rules)["l3"]:
         tiers.append(3)
     return max(tiers)

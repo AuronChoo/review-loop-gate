@@ -85,6 +85,9 @@ class GitHub:
     def put(self, path, obj):
         return self._call("PUT", path, obj)
 
+    def patch(self, path, obj):
+        return self._call("PATCH", path, obj)
+
     def delete(self, path):
         return self._call("DELETE", path)
 
@@ -492,6 +495,33 @@ def _ensure_files(gh, facts, repo, pr):
     ]
 
 
+def _open_items_comment(gh, repo, pr, body):
+    """Post the open-decision-items comment, or edit the review loop's earlier one in place.
+
+    Returns "posted", "updated" or "failed:<status>". Never raises: the comment is a notice for
+    people and never changes the verdict or the exit code."""
+    try:
+        target = None
+        for c in paged(gh.get, "/repos/%s/issues/%d/comments" % (repo, pr)):
+            user = c.get("user") if isinstance(c, dict) else None
+            if (
+                isinstance(user, dict)
+                and user.get("type") == "Bot"
+                and auto_merge.open_items_marker(c.get("body"))
+                and isinstance(c.get("id"), int)
+            ):
+                target = c["id"]
+        if target is None:
+            gh.post("/repos/%s/issues/%d/comments" % (repo, pr), {"body": body})
+            return "posted"
+        gh.patch("/repos/%s/issues/comments/%d" % (repo, target), {"body": body})
+        return "updated"
+    except ApiError as exc:
+        return "failed:%s" % (exc.status if isinstance(exc.status, int) else "none")
+    except Exception:  # no message: it may echo request data
+        return "failed:none"
+
+
 def cmd_auto_merge(args, env, http):
     """Label every open PR by its path rules and merge the ordinary (not L3) ones that are ready.
 
@@ -522,7 +552,7 @@ def cmd_auto_merge(args, env, http):
         numbers, dropped = [args.pr], 0
     else:
         numbers, dropped = open_prs(gh.get, repo, now=int(time.time()))
-    rows, errors, merged, warnings, cache = [], 0, 0, 0, {}
+    rows, errors, merged, warnings, notice_warnings, cache = [], 0, 0, 0, 0, {}
     for pr in numbers:
         try:
             facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post)
@@ -548,6 +578,17 @@ def cmd_auto_merge(args, env, http):
             print("%s: pr=%s path %s" % (AUTO_MERGE_PREFIX, pr, line))
         if verdict["decision"] != auto_merge.MERGE:
             result = "skip:%s" % verdict["reason"]
+            action, notice = auto_merge.plan_open_items_comment(facts, verdict)
+            if action == "write" and not dry_run:
+                outcome = _open_items_comment(gh, repo, pr, notice)
+                if outcome.startswith("failed:"):
+                    notice_warnings += 1
+                    print("%s: warning: pr=%s open-items comment not written (%s); verdict unchanged"
+                          % (AUTO_MERGE_PREFIX, pr, outcome.split(":", 1)[1]))
+                else:
+                    print("%s: pr=%s open-items comment %s (%d item(s))" % (AUTO_MERGE_PREFIX, pr, outcome, verdict["open_items"]))
+            elif action != "none":
+                print("%s: pr=%s open-items comment %s" % (AUTO_MERGE_PREFIX, pr, "would be written (dry run)" if action == "write" else "unchanged"))
         elif dry_run:
             result = "dry_run_would_merge"
         elif not do_merge:
@@ -571,8 +612,9 @@ def cmd_auto_merge(args, env, http):
         print("%s: pr=%s head=%s tier=%s labels=%s result=%s" % ((AUTO_MERGE_PREFIX,) + row))
     print(
         "%s: evaluated=%d merged=%d dropped_prs=%d read_errors=%d label_warnings=%d dry_run=%s merge=%s"
+        " notice_warnings=%d"
         % (AUTO_MERGE_PREFIX, len(rows), merged, dropped, errors, warnings,
-           "true" if dry_run else "false", "true" if do_merge else "false")
+           "true" if dry_run else "false", "true" if do_merge else "false", notice_warnings)
     )
     return 1 if errors else 0
 

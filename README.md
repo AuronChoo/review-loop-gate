@@ -164,7 +164,7 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
   `dependabot_behind`／`dependabot_unresponsive`／`dependabot_stale` 排在所有原有候选之后：同一 PR 有更高优先级的事件时仍由它占用本次唯一的名额。`dependabot_ci_failed`／`dependabot_conflicted`（`ci_failed`／`conflicted` 持续到距 head 推送超过 `ci_red_hours`／`conflict_hours`；读不到推送时间不发）排在所有 owner 候选之前（`round_cap_p1`、`over_round_cap` 等 escalate 候选仍排在它们前面，免得新 head 推上来后人漏看）：Dependabot 自己不会修，否则 `codex_request`／`codex_unresponsive` 等会长期占着名额；只要 Dependabot PR 处于 `ci_failed`／`conflicted`（即使还在宽限期内、或读不到推送时间），就不发同一情况的 `ci_red_stale`／`merge_conflict`，不会再有第二条提醒链。coding agent 推到 PR 后 PR 里有非 Dependabot 的 commit，`dependabot-merge` 会报 `foreign_commits`、不再自动合并，之后按该 PR 正常的审查与合并规则收尾（重新确认最新 head 的审查结论和未解决的 P1，规则要求时由人决定），不绕过 P1／轮数上限等规则。Codex 审完当前 head 但结论未知（见上条）且没有未解决的 P1 时，同样不发这两类；Codex 还没审当前 head 时照常发。draft 的 Dependabot PR 不发这两类（draft 由 `draft_idle` 处理，也不读取其审查情况），其余三类照常。Dependabot PR 处于 `ci_failed` 或 `conflicted` 时不发 `dependabot_behind`（不和「交给 coding agent 修复」冲突，包括 `dependabot_ci_failed` 提醒间隔内；`behind` 计数不变）；但 draft 或审完但结论未知时这两类不适用，`dependabot_behind` 照常发。非 Dependabot PR 的行为不变。提醒、间隔和 `owner_unresponsive` 规则与其他提醒相同。Dependabot PR 不需要人工批准，这五类事件都只发给 owner。事件里新增字段 `dependabot`：Dependabot PR 为 `{"behind": true|false|null, "rebase_unanswered": bool, "stale_30d": bool, "ci_failed": bool, "conflicted": bool}`，其他 PR 为 `null`。
 - Dependabot 计数：每次 sweep-plan 按本次读取到的全部 open PR（不只是有事件的 PR）计数，固定在 stdout 与 step summary 各输出一行 `dependabot: open=N behind=B unresponsive=U stale_30d=S`（为 0 也输出；`behind` 只计确认落后的），plan JSON 里有同样计数的 `dependabot` 对象。
 - 提醒：同一 head 同一类最多 `max_reminders` 次，间隔至少 `remind_every_hours`；之后只给 `supervisor` 发一次 `owner_unresponsive`（未设 `supervisor` 就不发）。只有 `escalate` 的八类（轮数上限三类、`approval_needed`、四个断路器）会请人决定。
-- 轮数：Codex 审完的不同 commit 数（Codex 的 PR review、`Reviewed commit` 回执、已完成的状态标记；短 SHA 按前缀合并）。上限 L0=1、L1=2、L2=3、L3=3。等级：PR 标签 `risk:Lx` 决定基准（可以调低），没有标签时用 `default_tier`；PR 正文的 `risk_tier: Lx` 只能调高；改动（含重命名前的旧路径）命中任一 L3 路径规则（见下文「路径规则」，含调用方的 `l3_paths`）一律 L3，标签调不低。未解决的 P1：Codex 开的、还没 resolve 的 P1 review thread（任何一轮都算，经 GraphQL 分页读取，最多 10 页、每页 100 个），加上当前 head 上 Codex review 正文里的 P1 标记。只要存在未解决的 P1，不论 Codex 状态标记怎么写（甚至没有标记），都按「有未解决发现」处理：没到上限发 `findings_unaddressed`，到上限发 `round_cap_p1`，绝不发 `ready_unmerged` 或 `approval_needed`。任何一页读不到、页数用尽或分页信息不完整时，不使用部分计数，改为 Codex 所有轮次的行内 P1 都算（宁可升级，不让 owner 直接收尾）。只认 Codex 自己写的内容。
+- 轮数：Codex 审完的不同 commit 数（Codex 的 PR review、`Reviewed commit` 回执、已完成的状态标记；短 SHA 按前缀合并）。上限 L0=1、L1=2、L2=3、L3=3。等级：PR 标签 `risk:Lx` 决定基准（可以调低），没有标签时用 `default_tier`；PR 正文的 `risk_tier: Lx` 与已勾选的风险分级选项框（`- [x] L3：…`）只能调高；改动（含重命名前的旧路径）命中任一 L3 路径规则（见下文「路径规则」，含调用方的 `l3_paths`）一律 L3，标签调不低。未解决的 P1：Codex 开的、还没 resolve 的 P1 review thread（任何一轮都算，经 GraphQL 分页读取，最多 10 页、每页 100 个），加上当前 head 上 Codex review 正文里的 P1 标记。只要存在未解决的 P1，不论 Codex 状态标记怎么写（甚至没有标记），都按「有未解决发现」处理：没到上限发 `findings_unaddressed`，到上限发 `round_cap_p1`，绝不发 `ready_unmerged` 或 `approval_needed`。任何一页读不到、页数用尽或分页信息不完整时，不使用部分计数，改为 Codex 所有轮次的行内 P1 都算（宁可升级，不让 owner 直接收尾）。只认 Codex 自己写的内容。
 - 去重与上限：每发出一个事件（POST 2xx 之后）在 PR head 写一个 commit status，context 为 `review-loop/sweep-<slot>`，description 为 `event_id`。新 head 从零开始。`event_id` 由 repo、PR、head、slot、第几次决定，两个并发运行算出同一个 id，接收端去重。gate 的 CI 判断忽略 `review-loop/` 开头的 status。
 - 不会成环：sweep 只读 PR、只写 commit status；commit status 不会触发调用方的 workflow；sweep 自己从不留言、不重新触发 Codex 或 CI。
 - 阈值（`thresholds` 输入，`key=整数` 逗号分隔，越界即失败）：`codex_wait_minutes=45`、`findings_hours=3`、`ci_red_hours=3`、`ci_stuck_hours=6`、`conflict_hours=6`、`ready_hours=4`、`draft_hours=48`、`remind_every_hours=12`、`max_reminders=2`、`max_events=20`（每次运行最多发几个，其余下次）、`dependabot_response_hours=6`（1–168）、`dependabot_stale_days=30`（1–365）、`max_total_lines=0`（1–99999）、`max_fix_round_lines=0`（1–99999）、`max_new_files_per_round=0`（1–200）、`nonconverging_rounds=0`（2–10）。这四个断路器阈值也接受 `0`，即关闭。讨论过的取值（`max_total_lines=600`、`max_fix_round_lines=150`、`max_new_files_per_round=3`、`nonconverging_rounds=2`）不是默认值；要用的 repo 自己在 `thresholds` 里设。
@@ -196,7 +196,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 
 ### 分级
 
-等级与 sweep 用同一套规则（`sweep.tier_of`）：`risk:Lx` 标签定基准（可调低），没有标签用 `default_tier`（默认 L2）；正文 `risk_tier: Lx` 只能调高；改动命中任一 L3 路径规则一律 L3。
+等级与 sweep 用同一套规则（`sweep.tier_of`）：`risk:Lx` 标签定基准（可调低），没有标签用 `default_tier`（默认 L2）；正文 `risk_tier: Lx` 与**已勾选的风险分级选项框**（`- [x] L3：…`，见下文「待决项与风险分级选项框」）只能调高，勾了多个取最高；改动命中任一 L3 路径规则一律 L3。勾 `L0`～`L2` 不会把路径规则、标签或 `default_tier` 算出的等级调低；勾 `L3` 即按 L3 处理（`skip:tier_l3`，贴审批标签）。
 
 **路径白名单（`l0_paths`／`l1_paths`／`l2_paths`，可选）**：三个输入都为空时按上面的规则（现行行为不变）。任一不为空即开启白名单：
 
@@ -221,13 +221,26 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 
 - PR open、不是 fork、不是 draft、head 是完整 SHA、base 是默认分支、`mergeable` 为 true。
 - 等级不是 L3（`tier_l3`）；PR 上没有审批标签（`approval_label`）；没有 `hold_labels` 中的标签（`hold_label`，默认 `do-not-merge,needs-decision,blocked,hold,wip`，不分大小写）。
-- **没有待决项**（`open_decision_items`）：PR 正文里没有未勾选的任务项（`- [ ]`、`* [ ]`、`1. [ ]`，HTML 注释与代码块里的不算）。要把待决事项挂在 PR 上，就写成未勾选的任务项或贴 hold 标签。
+- **没有待决项**（`open_decision_items`）：PR 正文里没有未勾选的任务项（`- [ ]`、`* [ ]`、`1. [ ]`，HTML 注释与代码块里的不算，PR 模板的风险分级选项框也不算，见下文）。要把待决事项挂在 PR 上，就写成未勾选的任务项或贴 hold 标签。
 - 恰好一条 Codex 状态标记，`completed` 且针对当前 head；Codex 审过的不同 commit 数不超过该等级的轮数上限（`over_round_cap`）。
 - **CI 绿**（`none`、`pending`、`unknown`、`red` 都不算；没有 CI 的 repo 永远不会自动合并）。
 - **未解决的 Codex P1 为 0**（读法与 sweep、dependabot-merge 相同；读不全时按保守口径）。`block_on: any` 时标记里 `has_unresolved_findings` 不是 false 也挡。
 - **共用文件已更新 base**：head 落后 base 且 base 自分岔点后改过的文件与本 PR 有交集时不合并（`base_overlap`），先更新 base（rebase 或 merge 皆可）再让闸门重跑；落后但交集未知（compare 读不到，或 base 改了 300 个以上文件）也不合并（`base_overlap_unknown`）。只落后、没有交集照常合并；base 已并入 head（`behind_by` 为 0）视为已更新。读法与 sweep 的 `rebase_required` 相同。
 
 合并调用 `PUT /repos/{repo}/pulls/{n}/merge`，带评估时的 head SHA 与 `merge_method`；head 变了 GitHub 会拒绝。合并成功后在 PR 上发一条以 `<!-- review-loop-auto-merge:v1 -->` 开头的**事后摘要**（等级、head、合并 commit、CI、P1 数、轮数、base 是否落后、命中的路径规则），同样写进 job summary。注意：用 `github.token` 的合并不会触发 `push` workflow，也不会触发 gate 的 `merged` 通知（见上文限制），所以摘要由本 job 自己发。
+
+### 待决项与风险分级选项框
+
+规则在 `review_loop_gate/body_items.py`（纯函数）。
+
+- **风险分级选项**：任务项的文字以 `L0`～`L3` 开头（不分大小写，可包在 `**`、`__` 或反引号里），紧接着的字符不是字母、数字或 `_`：`L0：只动文件`、`L3: deploy`、`l2 共用脚本`、`**L1**`、`L3` 都是；`请 owner 确认 L3 范围`（不以等级开头）、`L30`、`L3x` 都不是。全角、半角冒号都可以。
+- **选项组**：一串连续的任务项（中间只允许空行），其中至少两个风险分级选项、且等级互不相同。这正是 PR 模板「风险分级」下四个互斥的框，作者只勾一个。组内**未勾选**的风险分级选项不算待决项。
+- 保守边界：单独一个 `- [ ] L3 …`（不成组）照样算待决；同一串里等级重复（例如模板四个框旁边再加 `- [ ] L3 范围待定`）整串都不排除；组内的普通任务项（`- [ ] 请 owner 确认`）照样算。
+- 已勾选的风险分级选项（成不成组都算）是等级声明，只能调高等级（见「分级」）。
+
+**待决项留言**：因 `open_decision_items` 不合并时，本 job 在 PR 上留**一则**留言列出待决项（序号、正文行号、原文；`@` 会加零宽字符免得 @ 到人，`<` 转义，每项最多 200 字、最多列 50 项）。去重：留言第一行是隐藏标记 `<!-- review-loop-open-items:v1 digest=<16 hex> -->`，digest 是各待决项「行号 + 原文」的 SHA-256 前 16 位。最新一则 Bot 账号写的标记留言 digest 相同就不写；不同就**编辑**那则留言（`PATCH /repos/{repo}/issues/comments/{id}`），没有才新发。待决项清空后不再发、也不删旧留言。只认 Bot 账号写的标记，人贴一个标记压不掉通知。`dry_run` 不写，只在日志里写 `would be written`。留言读写失败只打印 `warning: pr=N open-items comment not written (...)`、计入汇总行的 `notice_warnings`，不改变判定结果，也不让 job 失败。
+
+权限：留言用 `issues: write`（或 `pull-requests: write`）。`review-loop-auto-merge.yml` 的 job 与 `examples/auto-merge-caller.yml` 的 `permissions` 本来就有 `issues: write` 和 `pull-requests: write`（发合并摘要用），按示例接入的调用方不用改；自己裁剪过权限的调用方要补回 `issues: write`，否则只会看到 `notice_warnings`。
 
 ### 贴标
 
