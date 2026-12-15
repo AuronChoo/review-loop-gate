@@ -33,6 +33,11 @@ jobs:
       l0_paths: "<L0_PATHS>"
       l1_paths: "<L1_PATHS>"
       l2_paths: "<L2_PATHS>"
+      # Optional tier 1 (instead of the allowlists above, which must then stay ""): only docs/reviews/
+      # docs and added test files without skip markers can merge. Dry-run (log only) until
+      # tier1_enforce is true. See README (Tier 1).
+      # tier1: "docs,tests"
+      # tier1_enforce: false
       approval_label: <APPROVAL_LABEL>  # e.g. needs-approval
       pr_number: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '') }}
       dry_run: ${{ inputs.dry_run == true }}

@@ -71,6 +71,7 @@ REASONS = NOTIFY_REASONS | frozenset(
         "webhook_unconfigured",
         "pr_not_merged",
         "pr_event_incomplete",
+        "no_action_needed",
     }
 )
 

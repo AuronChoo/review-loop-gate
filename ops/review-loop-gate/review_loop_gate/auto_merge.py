@@ -15,6 +15,10 @@ The auto-merge label is informational: adding it by hand merges nothing.
 With the caller's l0/l1/l2_paths allowlists set, the tier is the highest over the changed files, a
 file on no list is L3, and a risk:Lx label can only raise the tier (sweep.tier_of).
 
+With the caller's tier1 classes set (tier1.py), the allowlist is the built-in tier-1 one instead
+(docs/reviews/ docs, added test files without skip markers, nothing on the sensitive list), labels
+can only raise the tier, and until tier1_enforce is on the job only logs what it would do.
+
 Input is the facts dict of sweep_facts.gather_pr (github_facts.gather_facts plus mergeable, labels,
 body, files, previous_files, p1_open, reviewed).
 """
@@ -22,7 +26,7 @@ body, files, previous_files, p1_open, reviewed).
 import hashlib
 import re
 
-from . import body_items, model, risk_paths
+from . import body_items, model, risk_paths, tier1
 from .dependabot_merge import BLOCK_ON_ANY, BLOCK_ON_P1, is_dependabot, parse_block_on
 from .marker import CODEX_LOGIN, FULL_SHA_RE, MARKER, parse_review_state, sha_eq
 from .sweep import tier_of
@@ -75,6 +79,7 @@ REASONS = frozenset(
         "base_overlap_unknown",
     }
     | set(CI_REASONS.values())
+    | tier1.REASONS
 )
 
 ROUND_CAPS = {0: 1, 1: 2, 2: 3, 3: 3}
@@ -115,6 +120,8 @@ class Config(object):
         l0_paths="",
         l1_paths="",
         l2_paths="",
+        tier1_classes="",
+        tier1_enforce=False,
     ):
         tier = (default_tier or "L2").strip()
         m = re.match(r"\AL([0-3])\Z", tier)
@@ -126,6 +133,14 @@ class Config(object):
             self.allow = risk_paths.allowlist(l0_paths, l1_paths, l2_paths)
         except risk_paths.ConfigError as exc:
             raise ConfigError(str(exc)) from None
+        try:
+            self.tier1 = tier1.Policy(tier1_classes, tier1_enforce)
+        except tier1.ConfigError as exc:
+            raise ConfigError(str(exc)) from None
+        if self.tier1 and tier1.DEPENDABOT in self.tier1.classes:
+            raise ConfigError("tier1 class dependabot belongs to the Dependabot merge job")
+        if self.tier1 and self.allow:
+            raise ConfigError("tier1 and l0/l1/l2_paths cannot both be set")
         self.labels = {
             "auto_merge": parse_label(auto_merge_label, DEFAULT_LABELS["auto_merge"]),
             "approval": parse_label(approval_label, DEFAULT_LABELS["approval"]),
@@ -160,8 +175,9 @@ def tier(facts, cfg):
     """(tier 0..3, path classification). The tier rules are sweep.tier_of, shared with the sweep."""
     paths = risk_paths.changed_paths(facts)
     cls = risk_paths.classify(paths, cfg.rules)
-    cls["unlisted"] = cfg.allow.classify(paths)["unlisted"] if cfg.allow else []
-    return tier_of(facts, cfg.default_tier, cfg.rules, cfg.allow), cls
+    allow = tier1.FileAllow(facts, cfg.tier1) if cfg.tier1 else cfg.allow
+    cls["unlisted"] = allow.classify(paths)["unlisted"] if allow else []
+    return tier_of(facts, cfg.default_tier, cfg.rules, allow), cls
 
 
 def plan_labels(facts, cfg, pr_tier, cls):
@@ -249,6 +265,10 @@ def evaluate(facts, cfg):
         reasons.append("files_unknown")
     pr_tier, cls = tier(f, cfg)
     labels_now = _label_names(f)
+    tier1_reasons = None
+    if cfg.tier1:
+        tier1_reasons = [] if is_dependabot(f.get("author")) else tier1.ordinary_reasons(f, cfg.tier1)
+        reasons.extend(tier1_reasons)
     if pr_tier == 3:
         reasons.append("tier_l3")
     if _has(labels_now, cfg.labels["approval"]):
@@ -298,6 +318,7 @@ def evaluate(facts, cfg):
         "open_items": items,
         "open_item_list": item_list,
         "rounds": _rounds(f.get("reviewed")),
+        "tier1": tier1_reasons,
     }
     if reasons:
         out.update(decision=SKIP, reason=reasons[0], reasons=reasons)

@@ -16,6 +16,9 @@ jobs:
       owner: <OWNER_SLUG>
       # 可选：job 的 runner（JSON，经 fromJSON）。省略即 GitHub 托管的 "ubuntu-24.04"。
       # runs_on: '["self-hosted","linux"]'
+      # 可选：「无需动作」过滤。PR 作者与合并者都在名单里、已合并、无未解决 P1、CI 绿时不发合并通知，
+      # 每一笔都写 review-loop/quiet-notify_merged commit status 与日志。省略即全部照发。
+      # quiet_authors: "<QUIET_AUTHOR_LOGINS>"
     secrets:
       REVIEW_LOOP_WEBHOOK: ${{ secrets.REVIEW_LOOP_WEBHOOK }}
       REVIEW_LOOP_WEBHOOK_KEY: ${{ secrets.REVIEW_LOOP_WEBHOOK_KEY }}
