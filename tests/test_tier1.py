@@ -151,6 +151,8 @@ class Tests(unittest.TestCase):
             "fdescribe('x', fn)", "@pytest.mark.xfail", "pytest.skip('no')", "@unittest.skip('no')",
             "self.skipTest('no')", "t.Skip(\"later\")", "@Disabled", "#[ignore]", "test.skipIf(cond)('x', fn)",
             "@pytest.mark.skipif(True, reason='x')", "it.only(`x`, fn)",
+            "test.only.each([1, 2])('x %i', fn)", "describe.skip.each([1])('x', fn)",
+            "pytest.param(1, marks=pytest.mark.xfail(reason='x'))", "pytest.param(2, marks=[pytest.mark.skip])",
         ]
         for line in hits:
             self.assertEqual(len(tier1.skip_markers("+" + line)), 1, line)
@@ -257,6 +259,12 @@ class DependabotRules(unittest.TestCase):
     def test_sensitive_path_on_a_dependabot_pr_is_held(self):
         v = bot_verdict(bot_facts(files=["infra/package.json"]))
         self.assertIn("tier1_sensitive_path", v["reasons"])
+
+    def test_shipped_l3_paths_hold_a_dependabot_pr(self):
+        for path in ("auth/package.json", "production/package.json", "services/billing/package-lock.json"):
+            v = bot_verdict(bot_facts(files=[path]))
+            self.assertEqual(v["decision"], "skip", path)
+            self.assertIn("tier1_l3_path", v["reasons"], path)
 
     def test_class_off_holds(self):
         f = bot_facts()

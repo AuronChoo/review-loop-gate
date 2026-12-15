@@ -54,10 +54,10 @@ TEST_PATTERNS = (
 # A false hit only holds a PR for a human, so the list leans wide.
 SKIP_MARKER_RE = re.compile(
     r"(?:"
-    r"\.(?:skip|only|todo|fixme|skipIf|runIf)\s*[(`]"  # it.skip(, describe.only(, test.todo(, test.skipIf(
+    r"\.(?:skip|only|todo|fixme|skipIf|runIf)\b"  # it.skip(, describe.only(, test.only.each(, test.skipIf(
     r"|(?<![\w.$])(?:xit|xtest|xdescribe|xcontext|xspecify|fit|fdescribe|fcontext|ftest)\s*\("
     r"|\bpytest\.(?:skip|xfail|importorskip)\b"
-    r"|@pytest\.mark\.(?:skip|skipif|xfail)\b"
+    r"|\bpytest\.mark\.(?:skip|skipif|xfail)\b"  # decorators and pytest.param(..., marks=...)
     r"|\bunittest\.(?:skip|skipIf|skipUnless|expectedFailure)\b"
     r"|@(?:skip|skipIf|skipUnless|expectedFailure)\b"
     r"|\bskipTest\s*\("
@@ -96,6 +96,7 @@ REASONS = frozenset(
     {
         "tier1_files_unknown",
         "tier1_sensitive_path",
+        "tier1_l3_path",
         "tier1_doc_excluded",
         "tier1_doc_status",
         "tier1_test_not_added",
@@ -320,6 +321,9 @@ def dependabot_reasons(facts, policy, now):
         paths = list(files) + [p for p in prev if isinstance(p, str)]
         if any(policy.sensitive(p) for p in paths):
             reasons.append("tier1_sensitive_path")
+        if risk_paths.classify(paths)["l3"]:
+            # The shipped L3 path rules apply on top, as they do for ordinary PRs (sweep.tier_of).
+            reasons.append("tier1_l3_path")
         if any(p.casefold().startswith(".github/") for p in paths):
             if "tier1_dependabot_github_actions" not in reasons:
                 reasons.append("tier1_dependabot_github_actions")
