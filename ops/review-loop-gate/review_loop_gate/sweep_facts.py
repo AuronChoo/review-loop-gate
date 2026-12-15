@@ -350,6 +350,34 @@ def commits_meta(commits):
     return out
 
 
+def commit_messages(commits):
+    """The commit messages of the PR's commits (str or None each)."""
+    out = []
+    for c in commits:
+        inner = c.get("commit") if isinstance(c, dict) and isinstance(c.get("commit"), dict) else {}
+        msg = inner.get("message")
+        out.append(msg if isinstance(msg, str) else None)
+    return out
+
+
+def file_meta(files):
+    """Per changed file: path, GitHub status, previous name and patch (None when GitHub left it out)."""
+    out = []
+    for f in files:
+        if not isinstance(f, dict):
+            continue
+        prev = f.get("previous_filename")
+        out.append(
+            {
+                "path": f.get("filename") if isinstance(f.get("filename"), str) else None,
+                "status": f.get("status") if isinstance(f.get("status"), str) else None,
+                "previous": prev if isinstance(prev, str) else None,
+                "patch": f.get("patch") if isinstance(f.get("patch"), str) else None,
+            }
+        )
+    return out
+
+
 def pushed_at(head_commit, head_check_runs):
     """When the head reached GitHub: the later of its committer date and its first check run's start.
 
@@ -422,6 +450,9 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None, read_fix_round
     full = [c.get("sha").lower() for c in commits if isinstance(c, dict) and isinstance(c.get("sha"), str)]
     head_commit = next((c for c in commits if isinstance(c, dict) and sha_eq(c.get("sha"), head)), {})
     facts["commits_meta"] = commits_meta(commits)
+    facts["commit_messages"] = commit_messages(commits)
+    head_ref = (raw.get("head") or {}).get("ref") if isinstance(raw.get("head"), dict) else None
+    facts["head_ref"] = head_ref if isinstance(head_ref, str) else None
     runs = paged(api_get, "/repos/%s/commits/%s/check-runs" % (repo, head), key="check_runs")
     facts["head_pushed_at"] = pushed_at(head_commit, runs)
     if facts["draft"]:
@@ -440,6 +471,7 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None, read_fix_round
     facts["p1_open"] = p1_open(review_comments, reviews, head, threads)
     files = paged(api_get, "/repos/%s/pulls/%d/files" % (repo, pr))
     facts["files"] = [f.get("filename") for f in files if isinstance(f, dict)]
+    facts["file_meta"] = file_meta(files)
     facts["counted_lines"] = counted_lines(files)
     facts["round_findings"] = round_findings(review_comments, facts["reviewed"], full)
     reads = read_fix_round and not dependabot

@@ -23,6 +23,10 @@ on:
         description: Comma-separated slugs copied on the notification, each matching ^[a-z][a-z0-9-]{0,31}$.
         type: string
         default: ""
+      quiet_authors:
+        description: 'Comma-separated GitHub logins. A merge notification is not sent when the PR author and the merger are both on this list, the PR is merged, no Codex P1 is open and CI on the head is green; each one held back is recorded as a review-loop/quiet-notify_merged commit status and a log line. Empty (default) means every notification is sent. Fail-open: anything unreadable or uncertain sends it.'
+        type: string
+        default: ""
       runs_on:
         description: 'JSON value for the job''s runs-on, read with fromJSON. Default "ubuntu-24.04" (a GitHub-hosted runner). A self-hosted caller passes a JSON array of labels, e.g. ["self-hosted","linux"].'
         type: string
@@ -114,6 +118,7 @@ jobs:
           REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
           REVIEW_LOOP_OWNER: ${{ inputs.owner }}
           REVIEW_LOOP_CC: ${{ inputs.cc }}
+          REVIEW_LOOP_QUIET_AUTHORS: ${{ inputs.quiet_authors }}
         run: /usr/bin/python3 -I -S -B gate/ops/review-loop-gate/run_gate.py decide --out "$RUNNER_TEMP/review-loop-decision.json"
 
       - name: Deliver once (signed POST, then record the event_id)

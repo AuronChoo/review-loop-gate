@@ -39,6 +39,14 @@ on:
         description: Allowlist of L2 path patterns. With the allowlist on, a risk:Lx label can only raise the tier, never lower it.
         type: string
         default: ""
+      tier1:
+        description: 'Tier-1 classes (comma separated: docs, tests). Set, only docs/reviews/ docs (never AGENTS.md or SKILL.md) and added test files without skip markers can merge, nothing on the tier-1 sensitive list, risk labels only raise the tier, and l0/l1/l2_paths must be empty. Empty (default) changes nothing. See README (Tier 1).'
+        type: string
+        default: ""
+      tier1_enforce:
+        description: With tier1 set, actually write labels and merge. Off (default) is tier-1 dry-run - log whether each PR would merge and why, write nothing.
+        type: boolean
+        default: false
       infra_paths:
         description: Extra path patterns that add the infra label, added to the shipped rules.
         type: string
@@ -168,6 +176,8 @@ jobs:
           REVIEW_LOOP_L0_PATHS: ${{ inputs.l0_paths }}
           REVIEW_LOOP_L1_PATHS: ${{ inputs.l1_paths }}
           REVIEW_LOOP_L2_PATHS: ${{ inputs.l2_paths }}
+          REVIEW_LOOP_TIER1: ${{ inputs.tier1 }}
+          REVIEW_LOOP_TIER1_ENFORCE: ${{ inputs.tier1_enforce }}
           REVIEW_LOOP_INFRA_PATHS: ${{ inputs.infra_paths }}
           REVIEW_LOOP_AUTO_MERGE_LABEL: ${{ inputs.auto_merge_label }}
           REVIEW_LOOP_APPROVAL_LABEL: ${{ inputs.approval_label }}

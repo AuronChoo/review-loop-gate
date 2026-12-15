@@ -26,5 +26,10 @@ jobs:
       block_on: p1
       codex_review: required  # "optional" where Codex does not review Dependabot PRs
       merge_method: squash
+      # Optional tier 1: only npm / pip patch updates, open at least cooldown_hours. Dry-run (log only)
+      # until tier1_enforce is true. See README (Tier 1).
+      # tier1: dependabot
+      # tier1_enforce: false
+      # cooldown_hours: "72"
       pr_number: ${{ format('{0}', github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '') }}
       dry_run: ${{ inputs.dry_run == true }}

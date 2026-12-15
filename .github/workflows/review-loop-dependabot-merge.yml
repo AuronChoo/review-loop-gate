@@ -24,6 +24,18 @@ on:
         description: required (exactly one completed Codex review marker for the current head) or optional (a PR with no Codex marker comment also passes; a marker that exists is still checked).
         type: string
         default: required
+      tier1:
+        description: 'Tier-1 classes; only "dependabot" is valid here. Set, only npm and pip semver-patch updates that change only manifest and lock files, opened at least cooldown_hours ago, can merge; GitHub Actions updates never. Empty (default) changes nothing. See README (Tier 1).'
+        type: string
+        default: ""
+      tier1_enforce:
+        description: With tier1 set, actually merge. Off (default) is tier-1 dry-run - log whether each PR would merge and why, merge nothing.
+        type: boolean
+        default: false
+      cooldown_hours:
+        description: With tier1 set, hours a Dependabot PR must have been open before it can merge (0..720). Default 72.
+        type: string
+        default: "72"
       merge_method:
         description: squash, merge or rebase.
         type: string
@@ -122,6 +134,9 @@ jobs:
           REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
           REVIEW_LOOP_DRY_RUN: ${{ inputs.dry_run }}
           REVIEW_LOOP_PR_NUMBER: ${{ inputs.pr_number }}
+          REVIEW_LOOP_TIER1: ${{ inputs.tier1 }}
+          REVIEW_LOOP_TIER1_ENFORCE: ${{ inputs.tier1_enforce }}
+          REVIEW_LOOP_COOLDOWN_HOURS: ${{ inputs.cooldown_hours }}
         run: |
           set -euo pipefail
           args=(dependabot-merge)

@@ -9,10 +9,14 @@ completed, for the current head. "optional": a PR with no Codex marker comment a
 repositories where Codex does not review Dependabot PRs. A marker that does exist is checked the
 same way in both modes, and the unresolved-P1 count always applies.
 
+tier1 (tier1.Policy with the "dependabot" class): only npm / pip semver-patch updates that touch only
+that ecosystem's manifest and lock files, nothing on the sensitive list, and opened at least
+cooldown_hours ago; never a GitHub Actions update. Off (None or falsy) changes nothing.
+
 Input is the facts dict of sweep_facts.gather_pr (github_facts.gather_facts plus mergeable, p1_open).
 """
 
-from . import model
+from . import model, tier1
 from .marker import CODEX_LOGIN, FULL_SHA_RE, MARKER, parse_review_state, sha_eq
 
 DEPENDABOT_LOGIN = "dependabot[bot]"
@@ -59,6 +63,7 @@ REASONS = frozenset(
         "foreign_commits",
     }
     | set(CI_REASONS.values())
+    | tier1.REASONS
 )
 
 
@@ -148,8 +153,10 @@ def _full_head(value):
     return value.lower() if isinstance(value, str) and FULL_SHA_RE.match(value.lower()) else None
 
 
-def evaluate(facts, block_on=BLOCK_ON_P1, codex_review=CODEX_REVIEW_REQUIRED):
-    """{"decision": "merge"|"skip", "reason": first failing reason or "dependabot_ready", "reasons": [...]}"""
+def evaluate(facts, block_on=BLOCK_ON_P1, codex_review=CODEX_REVIEW_REQUIRED, policy=None, now=None):
+    """{"decision": "merge"|"skip", "reason": first failing reason or "dependabot_ready", "reasons": [...]}
+
+    With a tier-1 policy the result also has "tier1": the tier-1 reasons (empty when tier 1 allows it)."""
     block_on = parse_block_on(block_on)
     codex_review = parse_codex_review(codex_review)
     f = facts if isinstance(facts, dict) else {}
@@ -214,6 +221,11 @@ def evaluate(facts, block_on=BLOCK_ON_P1, codex_review=CODEX_REVIEW_REQUIRED):
     ):
         reasons.append("unresolved_findings")
 
+    extra = {}
+    if policy:
+        t1 = tier1.dependabot_reasons(f, policy, now)
+        reasons.extend(t1)
+        extra["tier1"] = t1
     if reasons:
-        return {"decision": SKIP, "reason": reasons[0], "reasons": reasons}
-    return {"decision": MERGE, "reason": READY, "reasons": []}
+        return dict(extra, decision=SKIP, reason=reasons[0], reasons=reasons)
+    return dict(extra, decision=MERGE, reason=READY, reasons=[])

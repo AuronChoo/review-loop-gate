@@ -114,6 +114,24 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 - 调用方的 `pull_request` 触发类型要包含 `closed` 与 `auto_merge_disabled`（见 `examples/caller.yml`）。
 - 限制：用 workflow 自己的 `GITHUB_TOKEN` 完成的合并**不会触发**新的 workflow 运行（GitHub 的防递归规则），所以 repo 自己的自动化（例如定时的自动合并 job）做的合并不会产生 `merged` 通知。
 
+## 「无需动作」过滤（`quiet_authors`）
+
+gate 的可选输入 `quiet_authors`（逗号分隔的 GitHub login，最多 20 个，不分大小写）开启一条**决定性**规则（只看 GitHub 事实，不调用任何模型），把明确不需要任何人处理的通知留在本地不发。规则在 `review_loop_gate/quiet.py`（纯函数），默认空，即全部照发。
+
+规则 `merged_quiet_author`：合并通知（`notify_merged`）在以下**全部**成立时不发：
+
+- PR 作者（API `user`，`type` 为 `User`）在名单里；
+- 合并者（事件的 `merged_by`，没有时为 `sender`）在名单里；
+- 读到的 PR 已合并，且 head 是事件的 head；
+- 未解决的 Codex P1 为 0（读法与 sweep 相同）；
+- head 上的 CI 为 `green`（`none`、`pending`、`red`、`unknown` 都不算）。
+
+其他通知（`notify_owner`、`notify_failure`、`notify_auto_merge_disabled`）一律照发。
+
+- **fail-open**：名单格式不对（整条规则关闭并打印 warning）、任何一次读取失败、任何一项不成立或读不到，都照常发送。
+- **稽核轨迹**：每一笔不发的通知**先**在事件 head 上写一个 commit status（context `review-loop/quiet-notify_merged`，description `no_action_needed <event_id>`），写成功才不发；写不成功照常发送。另在日志与 step summary 各写一行 `review-loop-quiet: held event_id=… reason=no_action_needed rule=merged_quiet_author audit=… checks=…`；决定照发时也写一行 `review-loop-quiet: sent event_id=… checks=…`（或 `why=…`）。decision JSON 是 `skip`／`no_action_needed`，`would_decide` 为 `notify_merged`，并多一个 `quiet` 对象（规则、`event_id`、各项检查）。
+- 只多读：PR 的 check run 与 combined status（head）、review、review comment，以及一次 GraphQL review thread 查询；不需要新权限（`statuses: write` 本来就有）。
+
 ## 定时兜底 sweep
 
 事件驱动的 gate 只在 PR 事件发生时判断。下面这些情况没有任何事件会再来，PR 就会停住，所以另有一个定时 sweep：调用方用 `schedule`（建议每 1–2 小时）与 `workflow_dispatch` 调用 `review-loop-sweep.yml`。它列出所有 open PR，每个 PR 每次运行最多发一个带签名的事件（与 gate 同一信封、同一签名、同三个具名 secret）。
@@ -180,6 +198,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - 作者只认 GitHub API 返回的 PR `user`：`login == "dependabot[bot]"` 且 `type == "Bot"`，精确比较。标题、标签、分支名、正文一律不看。
 - 以下全部成立才合并，否则记 `skip:<原因>`：PR open、不是 fork、不是 draft、head 是完整 SHA、base 是 repo 默认分支、`mergeable` 为 true（计算中按 `mergeability_unknown` 跳过，下次再看）；恰好一条 Codex 状态标记，`status` 为 `completed` 且针对当前 head（`codex_review: optional` 时，没有标记也算通过，见下一条）；CI 为 `green`；未解决的 P1 计数为 0（读法与 sweep 相同：GraphQL review thread 加 head 上 Codex review 正文；读不全时按保守口径计数）。
 - `codex_review`：`required`（默认，即上面的规则）或 `optional`。`optional` 用于 Codex 不审 Dependabot PR 的 repo：PR 上没有任何 `chatgpt-codex-connector[bot]` 写的状态标记留言时，不再记 `no_codex_review`，其余条件照旧。只放宽这一种情况：标记存在时检查与 `required` 完全相同（多于一条或解析不了记 `ambiguous_marker`，针对旧 head 记 `codex_review_stale_head`，未完成记 `codex_review_in_progress`）；未解决的 P1 计数、CI、提交来源、作者等条件一条不少。留言列表没读到（不是列表）时仍记 `no_codex_review`；读留言出错是 `read_failed`。`optional` 且没有标记时，`block_on: any` 没有可读的 `has_unresolved_findings`，不挡。注意：repo 开了 Codex 自动审查时，`optional` 可能让 PR 在 Codex 开始审之前就合并；这种 repo 用 `required`。每次运行的汇总行末尾带 `codex_review=<值>`。
+- `tier1`／`tier1_enforce`／`cooldown_hours`：可选的第一级窄白名单（只收 npm、pip 的 patch 升级并有冷却期，排除 GitHub Actions；默认 dry-run），见下文「第一级（Tier 1）自动合并」。不设时规则不变。
 - `block_on`：`p1`（默认，只有未解决的 P1 挡住合并，即上面的规则）或 `any`（标记里 `has_unresolved_findings` 不是 false 也挡住）。
 - **没有 PR CI 的 repo 永远不会自动合并**：`ci` 为 `none`、`pending`、`unknown`、`red` 都不算绿。本 job 自己的 check（`review-loop-dependabot-merge`）不算 CI。
 - 提交来源：PR 的每一个 commit 都必须是 API 作者 `dependabot[bot]`、committer `web-flow`、签名 `verified` 且 reason 为 `valid`；缺少或有人手工推过 commit，记 `foreign_commits`／`commits_unknown`，不自动合并。
@@ -288,6 +307,22 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 复制 `examples/auto-merge-caller.yml` 到调用方 repo 的 `.github/workflows/auto-merge.yml`，按完整 SHA 钉住 `uses:` 与 `gate_ref`，填 `<CI_WORKFLOW_NAME>`、`l3_paths`、`approval_label`，以及可选的 `l0_paths`／`l1_paths`／`l2_paths`（不用就填 `""`）。workflow 名保持 `Auto Merge`（在 `own_workflows` 默认值里）。触发：PR 事件（含 `edited`、`labeled`、`unlabeled`，正文或标签变化立即重算）、Codex 留言、CI 完成、每小时的 `schedule`（`pr_number` 为空时按与 sweep 相同的窗口规则每次处理 50 个 open PR：窗口号是 `(当前 Unix 秒 // 3600) % 窗口数`，所以 open PR 超过 50 个的 repo 必须每小时运行，否则有的窗口永远轮不到）、手动 `workflow_dispatch`（`dry_run` 只评估，不写标签不合并）。`merge: false` 只贴标不合并，适合先观察。同时把 sweep 的 `approval_tiers` 改成 `L3`（L2 不再等人），并给 sweep 填同样的 `l3_paths`。
 
 权限：`actions: read`、`checks: read`、`contents: write`、`issues: write`（建标签、发摘要）、`pull-requests: write`、`statuses: read`；不需要任何 secret。branch protection 的必需审阅或检查仍然有效（GitHub 拒绝时记 `merge_failed:<状态码>`）；改了 workflow 文件的 PR，`github.token` 本来也合并不了。fork PR 上的 `pull_request` 运行只有只读 token，贴标会记警告；定时运行会补上。每行输出：`review-loop-auto-merge: pr=N head=<12 位> tier=Lx labels=+<加> -<摘> result=merged|skip:<原因>|merge_failed:<状态码>|dry_run_would_merge|label_only_would_merge|read_failed`。
+
+### 第一级（Tier 1）自动合并
+
+开始让 review loop 自己合并时用的窄白名单。规则在 `review_loop_gate/tier1.py`（纯函数），沿用上面的分级（`sweep.tier_of`，白名单模式：标签只能调高、不能调低）、路径规则与标签规则，不另造一套。调用方用输入 `tier1`（类别，逗号分隔）开启；空（默认）时两个 job 的行为完全不变。
+
+| 类别 | 用在 | 能合并的只有 |
+|---|---|---|
+| `docs` | `auto-merge` | `docs/reviews/` 下新增或修改的文件；任何位置、任何大小写的 `AGENTS.md`／`SKILL.md` 都不算（`tier1_doc_excluded`），删除或改名不算（`tier1_doc_status`） |
+| `tests` | `auto-merge` | PR **新增**的测试文件（`tests/`、`test/`、`__tests__/`、`spec/` 目录，`*.test.*`、`*.spec.*`、`test_*.py`、`*_test.py`、`*_test.go`、`*_spec.rb`）。修改、删除、改名的测试文件不算（`tier1_test_not_added`）；新增行里有 skip／xfail／only／todo／disabled 之类标记的不算（`tier1_test_skip_marker`）；GitHub 没给 patch 的不算（`tier1_test_patch_unknown`） |
+| `dependabot` | `dependabot-merge` | npm（分支 `dependabot/npm_and_yarn/`）与 pip（`dependabot/pip/`）的更新，每个依赖都是 semver patch（读 Dependabot 自己签名的 commit message 里的 `update-type: version-update:semver-patch`），只改该生态的 manifest 与锁文件，且 PR 开出至少 `cooldown_hours` 小时（默认 72，0–720）。GitHub Actions 的更新永远不算（`tier1_dependabot_github_actions`） |
+
+- 每个改动文件（含改名前的旧路径）都必须落在已开启的类别里；其他任何文件都让 PR 不合并（`tier1_path_not_allowed`，按 L3 处理）。原有条件（CI 绿、Codex 审完当前 head、P1 为 0、无待决项、`mergeable`、base 交集、内置 L3 路径规则等）照旧全部要满足。
+- **敏感清单**（`path_rules.json` 的 `tier1_sensitive`）：`.env.example`、`.env`、`.env.*`、`config/`、`configs/`、`config.*`、`*.config.*`、`schema/`、`schemas/`、`schema.*`、`*.schema.*`、`scripts/ci/`、`infra/`、`.claude/`、`CODEOWNERS`。改动路径任一命中即不合并（`tier1_sensitive_path`），不论类别。只在开启 Tier 1 时读取，不改变内置 L3 规则。
+- **冷却期**：用 PR 的创建时间。版本发布一定早于 Dependabot 开 PR，所以「PR 已开 N 小时」保证「新版已发布至少 N 小时」，不需要连外部 registry。Dependabot 重建 PR 会重新计时（更保守）。
+- **预设 dry-run**：开启 `tier1` 但 `tier1_enforce` 为 false（默认）时，job 对每个 PR 只打印「会不会合并」与理由，不贴标、不留言、不合并：`<prefix>: tier1 pr=N head=<12 位> mode=dry_run would_merge=true|false reasons=<全部原因>`，结果为 `tier1_dry_run_would_merge` 或 `skip:<原因>`；汇总行带 `tier1=<类别> tier1_mode=dry_run|enforce`。`tier1_enforce: true` 才真正合并。
+- `tier1` 与 `l0_paths`／`l1_paths`／`l2_paths` 不能同时设；`auto-merge` 只接受 `docs`、`tests`，`dependabot-merge` 只接受 `dependabot`；其他值是配置错误（exit 2）。
 
 ### 实测（验收）
 

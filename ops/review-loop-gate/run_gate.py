@@ -10,9 +10,10 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from review_loop_gate import auto_merge, dependabot_merge, model
+from review_loop_gate import auto_merge, dependabot_merge, model, quiet, tier1
 from review_loop_gate.decide import decide, decide_pr_event, triage_event
 from review_loop_gate.deliver import DeliveryError, deliver
+from review_loop_gate import github_facts
 from review_loop_gate.github_facts import ApiError, gather_facts, paged, pr_facts
 from review_loop_gate.payload import build_payload
 from review_loop_gate.signature import unwrap, verify
@@ -108,6 +109,62 @@ def _cc(value):
     return [part.strip() for part in text.split(",")] if text else []
 
 
+QUIET_PREFIX = "review-loop-quiet"
+
+
+def _quiet_info(gh, repo, pr, raw, head):
+    """The facts quiet.check reads: author, live state and head, CI on the head, open Codex P1s."""
+    info = dict(pr_facts(raw))
+    info["live_head"] = (info.get("head_sha") or "").lower() or None
+    info["author"] = github_facts.identity_facts(raw)["author"]
+    runs, statuses = github_facts._ci_results(gh.get, repo, head)
+    info["ci"] = github_facts.ci_state(runs, statuses)[0]
+    owner, _sep, name = repo.partition("/")
+    threads = sweep_facts.unresolved_p1_threads(gh.post, owner, name, pr)
+    reviews = paged(gh.get, "/repos/%s/pulls/%d/reviews" % (repo, pr))
+    review_comments = paged(gh.get, "/repos/%s/pulls/%d/comments" % (repo, pr))
+    info["p1_open"] = sweep_facts.p1_open(review_comments, reviews, head, threads)
+    return info
+
+
+def _quiet_filter(rec, raw, gh, repo, pr, env):
+    """Hold back a notification that needs no action (quiet.py), or return rec unchanged.
+
+    Fail-open: a bad quiet_authors list, a failed read, a rule that does not hold or an audit
+    status that cannot be written all send the notification as before. Every decision it takes on a
+    notification is logged; a held one is also recorded as a commit status before it is held."""
+    authors, bad = quiet.parse_authors(env.get("REVIEW_LOOP_QUIET_AUTHORS"))
+    if bad:
+        print("%s: warning: %s; filter off, notification sent as before" % (QUIET_PREFIX, bad))
+        return rec
+    if not quiet.applies(rec, authors):
+        return rec
+    event_id = build_payload(rec)["event_id"]
+    try:
+        info = _quiet_info(gh, repo, pr, raw, rec["head_sha"])
+    except Exception as exc:  # fail-open; class name only, the message may echo request data
+        print("%s: sent event_id=%s why=facts_unreadable:%s" % (QUIET_PREFIX, event_id, type(exc).__name__))
+        return rec
+    hold, checks = quiet.check(rec, info, authors)
+    if not hold:
+        print("%s: sent event_id=%s rule=%s checks=%s" % (QUIET_PREFIX, event_id, quiet.RULE_MERGED_QUIET_AUTHOR,
+                                                           quiet.checks_text(checks)))
+        return rec
+    try:
+        gh.post("/repos/%s/statuses/%s" % (repo, rec["head_sha"]), quiet.audit_status(event_id))
+    except Exception as exc:
+        print("%s: sent event_id=%s why=audit_not_written:%s" % (QUIET_PREFIX, event_id, getattr(exc, "status", None)
+                                                                 or type(exc).__name__))
+        return rec
+    held = quiet.held_record(rec, event_id, checks)
+    line = "%s: held event_id=%s reason=%s rule=%s audit=%s checks=%s" % (
+        QUIET_PREFIX, event_id, quiet.REASON, quiet.RULE_MERGED_QUIET_AUTHOR, held["quiet"]["audit"],
+        quiet.checks_text(checks))
+    print(line)
+    _append(env.get("GITHUB_STEP_SUMMARY"), "%s\n" % line)
+    return held
+
+
 def cmd_decide(args, env, http):
     repo = env.get("GITHUB_REPOSITORY")
     with open(env["GITHUB_EVENT_PATH"], encoding="utf-8") as fh:
@@ -119,10 +176,13 @@ def cmd_decide(args, env, http):
         rec["repo"] = repo
     elif verdict == "pr_event":
         pr, decision, pr_event = value
-        facts = pr_facts(GitHub(env, http).get("/repos/%s/pulls/%d" % (repo, pr)))
+        gh = GitHub(env, http)
+        raw = gh.get("/repos/%s/pulls/%d" % (repo, pr))
+        facts = pr_facts(raw)
         facts.update(repo=repo, pr=pr, webhook_configured=env.get("HAS_WEBHOOK") == "true")
         owner = (env.get("REVIEW_LOOP_OWNER") or "").strip()
         rec = decide_pr_event(facts, decision, pr_event, owner, _cc(env.get("REVIEW_LOOP_CC")))
+        rec = _quiet_filter(rec, raw, gh, repo, pr, env)
     else:
         has_webhook = env.get("HAS_WEBHOOK") == "true"
         facts = gather_facts(GitHub(env, http).get, repo, value, has_webhook, own_workflows=own)
@@ -363,6 +423,15 @@ def cmd_dependabot_merge(args, env, http):
         env.get("REVIEW_LOOP_CODEX_REVIEW") or dependabot_merge.CODEX_REVIEW_REQUIRED
     )
     dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true"
+    policy = tier1.Policy(
+        env.get("REVIEW_LOOP_TIER1") or "",
+        env.get("REVIEW_LOOP_TIER1_ENFORCE") == "true",
+        env.get("REVIEW_LOOP_COOLDOWN_HOURS"),
+    )
+    if policy and policy.classes - {tier1.DEPENDABOT}:
+        raise dependabot_merge.ConfigError("tier1 classes docs and tests belong to the auto-merge job")
+    tier1_dry = bool(policy) and not policy.enforce
+    now = int(time.time())
     own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
     gh = GitHub(env, http)
     if args.pr is not None:
@@ -380,11 +449,16 @@ def cmd_dependabot_merge(args, env, http):
             continue
         if not single and not dependabot_merge.is_dependabot(facts.get("author")):
             continue
-        verdict = dependabot_merge.evaluate(facts, block_on, codex_review)
+        verdict = dependabot_merge.evaluate(facts, block_on, codex_review, policy=policy or None, now=now)
         raw_head = facts.get("head_sha")
         head = raw_head.lower() if isinstance(raw_head, str) else ""
+        if policy:
+            print(tier1.log_line(DEPENDABOT_PREFIX, pr, head[:12], verdict["decision"] == dependabot_merge.MERGE,
+                                 verdict["reasons"], policy))
         if verdict["decision"] != dependabot_merge.MERGE:
             result = "skip:%s" % verdict["reason"]
+        elif tier1_dry:
+            result = "tier1_dry_run_would_merge"
         elif dry_run:
             result = "dry_run_would_merge"
         else:
@@ -397,8 +471,10 @@ def cmd_dependabot_merge(args, env, http):
     for row in rows:
         print("%s: pr=%s head=%s result=%s" % ((DEPENDABOT_PREFIX,) + row))
     print(
-        "%s: evaluated=%d merged=%d dropped_prs=%d read_errors=%d dry_run=%s codex_review=%s"
-        % (DEPENDABOT_PREFIX, len(rows), merged, dropped, errors, "true" if dry_run else "false", codex_review)
+        "%s: evaluated=%d merged=%d dropped_prs=%d read_errors=%d dry_run=%s codex_review=%s%s"
+        % (DEPENDABOT_PREFIX, len(rows), merged, dropped, errors, "true" if dry_run else "false", codex_review,
+           (" tier1=%s tier1_mode=%s cooldown_hours=%d" % (",".join(sorted(policy.classes)),
+            "enforce" if policy.enforce else "dry_run", policy.cooldown_hours)) if policy else "")
     )
     return 1 if errors else 0
 
@@ -493,6 +569,7 @@ def _ensure_files(gh, facts, repo, pr):
     facts["previous_files"] = [
         f.get("previous_filename") for f in files if isinstance(f, dict) and isinstance(f.get("previous_filename"), str)
     ]
+    facts["file_meta"] = sweep_facts.file_meta(files)
 
 
 def _open_items_comment(gh, repo, pr, body):
@@ -541,9 +618,13 @@ def cmd_auto_merge(args, env, http):
         l0_paths=env.get("REVIEW_LOOP_L0_PATHS") or "",
         l1_paths=env.get("REVIEW_LOOP_L1_PATHS") or "",
         l2_paths=env.get("REVIEW_LOOP_L2_PATHS") or "",
+        tier1_classes=env.get("REVIEW_LOOP_TIER1") or "",
+        tier1_enforce=env.get("REVIEW_LOOP_TIER1_ENFORCE") == "true",
     )
     method = dependabot_merge.parse_merge_method(env.get("REVIEW_LOOP_MERGE_METHOD") or "squash")
-    dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true"
+    # Tier 1 not yet enforced: log only, exactly like dry_run (no label, no comment, no merge).
+    tier1_dry = bool(cfg.tier1) and not cfg.tier1.enforce
+    dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true" or tier1_dry
     do_merge = env.get("REVIEW_LOOP_MERGE", "true") != "false"
     create = env.get("REVIEW_LOOP_CREATE_LABELS", "true") != "false"
     own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
@@ -576,6 +657,9 @@ def cmd_auto_merge(args, env, http):
             label_note = "+%s -%s" % (",".join(added) or "none", ",".join(removed) or "none")
         for line in auto_merge.risk_paths.summarize(verdict["paths"]["hits"]):
             print("%s: pr=%s path %s" % (AUTO_MERGE_PREFIX, pr, line))
+        if cfg.tier1:
+            print(tier1.log_line(AUTO_MERGE_PREFIX, pr, head[:12], verdict["decision"] == auto_merge.MERGE,
+                                 verdict["reasons"], cfg.tier1))
         if verdict["decision"] != auto_merge.MERGE:
             result = "skip:%s" % verdict["reason"]
             action, notice = auto_merge.plan_open_items_comment(facts, verdict)
@@ -589,6 +673,8 @@ def cmd_auto_merge(args, env, http):
                     print("%s: pr=%s open-items comment %s (%d item(s))" % (AUTO_MERGE_PREFIX, pr, outcome, verdict["open_items"]))
             elif action != "none":
                 print("%s: pr=%s open-items comment %s" % (AUTO_MERGE_PREFIX, pr, "would be written (dry run)" if action == "write" else "unchanged"))
+        elif tier1_dry:
+            result = "tier1_dry_run_would_merge"
         elif dry_run:
             result = "dry_run_would_merge"
         elif not do_merge:
@@ -612,9 +698,11 @@ def cmd_auto_merge(args, env, http):
         print("%s: pr=%s head=%s tier=%s labels=%s result=%s" % ((AUTO_MERGE_PREFIX,) + row))
     print(
         "%s: evaluated=%d merged=%d dropped_prs=%d read_errors=%d label_warnings=%d dry_run=%s merge=%s"
-        " notice_warnings=%d"
+        " notice_warnings=%d%s"
         % (AUTO_MERGE_PREFIX, len(rows), merged, dropped, errors, warnings,
-           "true" if dry_run else "false", "true" if do_merge else "false", notice_warnings)
+           "true" if dry_run else "false", "true" if do_merge else "false", notice_warnings,
+           (" tier1=%s tier1_mode=%s" % (",".join(sorted(cfg.tier1.classes)),
+            "enforce" if cfg.tier1.enforce else "dry_run")) if cfg.tier1 else "")
     )
     return 1 if errors else 0
 
@@ -676,6 +764,10 @@ def main(argv=None, env=None, http=None, clock=None):
         return 1
     except sweep.ConfigError as exc:
         print("review-loop-sweep: bad configuration: %s" % exc)
+        return 2
+    except tier1.ConfigError as exc:
+        prefix = AUTO_MERGE_PREFIX if args.cmd == "auto-merge" else DEPENDABOT_PREFIX
+        print("%s: bad configuration: %s" % (prefix, exc))
         return 2
     except dependabot_merge.ConfigError as exc:
         prefix = AUTO_MERGE_PREFIX if args.cmd == "auto-merge" else DEPENDABOT_PREFIX

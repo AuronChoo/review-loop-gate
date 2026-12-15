@@ -1,6 +1,10 @@
 {
   "schema": "review-loop-path-rules.v1",
   "about": "Path rules of the review loop. One place: risk_paths.py reads this file, the auto-merge job and the sweep both classify PRs with it. A rule with tier L3 makes every PR that touches one of its paths L3 (needs human approval, never auto-merged); tier null only adds labels. infra true adds the infra label. Pattern syntax is in README.md (Path rules). Callers extend these rules with the l3_paths / infra_paths inputs; they cannot remove one.",
+  "tier1_sensitive": {
+    "why": "Tier-1 auto-merge (tier1.py) never merges a PR that touches one of these paths, whatever the file class; the L3 rules below apply on top. Only read when a caller turns tier 1 on.",
+    "paths": [".env.example", ".env", ".env.*", "**/config/", "**/configs/", "config.*", "*.config.*", "**/schema/", "**/schemas/", "schema.*", "*.schema.*", "scripts/ci/", "**/scripts/ci/", "**/infra/", ".claude/", "**/.claude/", "CODEOWNERS"]
+  },
   "rules": [
     {
       "id": "workflows",
