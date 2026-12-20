@@ -188,6 +188,19 @@ def _now(env, clock):
     return int(clock())
 
 
+def _run_rotation(env, now):
+    """Window rotation counter: the caller workflow's run number, else the Unix hour.
+
+    GITHUB_RUN_NUMBER grows by one per run of the caller workflow (scheduled or manual) and stays
+    the same on a re-run, so consecutive runs take consecutive windows at any schedule interval.
+    The Unix hour is the fallback outside GitHub Actions; it rotates only with an hourly schedule.
+    """
+    raw = (env.get("GITHUB_RUN_NUMBER") or "").strip()
+    if raw.isascii() and raw.isdigit() and len(raw) <= 18:
+        return int(raw)
+    return int(now) // 3600
+
+
 def cmd_sweep_plan(args, env, http, clock):
     """Read-only: list open PRs, replay the gate decision, plan at most one sweep event per PR."""
     repo = env.get("GITHUB_REPOSITORY")
@@ -195,7 +208,7 @@ def cmd_sweep_plan(args, env, http, clock):
     now = _now(env, clock)
     own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
     gh = GitHub(env, http)
-    numbers, dropped = open_prs(gh.get, repo, now=now)
+    numbers, dropped = open_prs(gh.get, repo, rotation=_run_rotation(env, now))
     items, rows, errors = [], [], 0
     bots = {"open": 0, "behind": 0, "unresponsive": 0, "stale_30d": 0}
     fix_round = cfg.t["max_fix_round_lines"] > 0 or cfg.t["max_new_files_per_round"] > 0
@@ -551,7 +564,7 @@ def cmd_auto_merge(args, env, http):
     if args.pr is not None:
         numbers, dropped = [args.pr], 0
     else:
-        numbers, dropped = open_prs(gh.get, repo, now=int(time.time()))
+        numbers, dropped = open_prs(gh.get, repo, rotation=int(time.time()) // 3600)
     rows, errors, merged, warnings, notice_warnings, cache = [], 0, 0, 0, 0, {}
     for pr in numbers:
         try:
