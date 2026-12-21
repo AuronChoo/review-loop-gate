@@ -254,7 +254,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - **标签不存在时**：先 `GET /repos/{repo}/labels/{name}`；404 且 `create_labels: true`（默认）时用固定颜色与说明创建；创建被拒（例如 token 没有权限）或 `create_labels: false` 时打印 `warning: label ... not applied`，跳过这一个标签，继续处理（不让 `POST /issues/{n}/labels` 隐式建标签）。选择「能建就建，不能建就警告继续」的原因：标签只是给人看的，合并判断不依赖它，所以缺标签不该让 gate 失败或挡住其他 PR；而自动创建让新接入的 repo 不需要人工预建标签。标签读写的任何错误都不会让 job 失败，只计入汇总行的 `label_warnings`。
 - 审批标签的名字是调用方输入（模板只用通用默认值）；要用特定的人名标签，在调用方填 `approval_label`。
 - `delete_head_branch`（默认 `false`）：设为 `true` 时，合并成功后删除 PR 的 head 分支。用 `github.token` 合并时，GitHub 的「自动删除 head 分支」设置不生效，所以由本 job 删除。只删同一 repo 的分支（fork 不删），不删 base 与默认分支。删除用一次原子的 GraphQL `updateRefs`（`beforeOid` = 被合并的 head）：分支只要被 push 移动过，GitHub 就拒绝，分支保留，所以合并后再 push 的提交不会丢。被拒后重读分支分类：确实不存在才记 `gone`，仍指向 head 记 `failed:refused`。每个 PR 打印一行 `head branch deleted|gone|kept:<原因>|failed:<状态码>`；`failed` 计入 `label_warnings`，不影响 exit code。
-- `merge_l3`（默认 `false`）：设为 `true` 时，L3 PR 也按上面的条件自动合并。它贴 `auto-merge` 标签，不贴审批标签。人手工贴审批标签或 hold 标签，仍会挡住合并。改了 workflow 文件的 PR，GitHub 不让 `github.token` 合并（记 `merge_failed:<状态码>`），仍要人合并。用 `merge_l3` 时，把 sweep 的 `approval_tiers` 设成 `""`，sweep 就不再对 L3 发 `approval_needed`。
+- `merge_l3`（默认 `false`）：设为 `true` 时，L3 PR 也按上面的条件自动合并。它贴 `auto-merge` 标签，不贴审批标签。人手工贴审批标签或 hold 标签，仍会挡住合并。除此之外没有别的东西挡 L3：`github.token` 可以合并改了 workflow 文件的 PR（2026-12-21 实测：AuronChoo/agents#280 改了 `.github/workflows/auto-merge.yml`，由本 job 合并）。所以开了 `merge_l3`，gate 可以修改并合并自己的调用方与 pin；要挡就贴 hold 或审批标签。用 `merge_l3` 时，把 sweep 的 `approval_tiers` 设成 `""`，sweep 就不再对 L3 发 `approval_needed`。
 
 ### 路径规则
 
@@ -289,7 +289,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 
 复制 `examples/auto-merge-caller.yml` 到调用方 repo 的 `.github/workflows/auto-merge.yml`，按完整 SHA 钉住 `uses:` 与 `gate_ref`，填 `<CI_WORKFLOW_NAME>`、`l3_paths`、`approval_label`，以及可选的 `l0_paths`／`l1_paths`／`l2_paths`（不用就填 `""`）。workflow 名保持 `Auto Merge`（在 `own_workflows` 默认值里）。触发：PR 事件（含 `edited`、`labeled`、`unlabeled`，正文或标签变化立即重算）、Codex 留言、CI 完成、每小时的 `schedule`（`pr_number` 为空时每次处理一个 50 个 open PR 的窗口。窗口号是 `(当前 Unix 秒 // 3600) % 窗口数`，与 sweep 的运行序号规则不同：本 workflow 的运行序号也随 PR 事件增加，不能用来轮替。所以 open PR 超过 50 个的 repo 必须每小时运行，否则有的窗口永远轮不到）、手动 `workflow_dispatch`（`dry_run` 只评估，不写标签不合并）。`merge: false` 只贴标不合并，适合先观察。同时把 sweep 的 `approval_tiers` 改成 `L3`（L2 不再等人），并给 sweep 填同样的 `l3_paths`。
 
-权限：`actions: read`、`checks: read`、`contents: write`、`issues: write`（建标签、发摘要）、`pull-requests: write`、`statuses: read`；不需要任何 secret。branch protection 的必需审阅或检查仍然有效（GitHub 拒绝时记 `merge_failed:<状态码>`）；改了 workflow 文件的 PR，`github.token` 本来也合并不了。fork PR 上的 `pull_request` 运行只有只读 token，贴标会记警告；定时运行会补上。每行输出：`review-loop-auto-merge: pr=N head=<12 位> tier=Lx labels=+<加> -<摘> result=merged|skip:<原因>|merge_failed:<状态码>|dry_run_would_merge|label_only_would_merge|read_failed`。
+权限：`actions: read`、`checks: read`、`contents: write`、`issues: write`（建标签、发摘要）、`pull-requests: write`、`statuses: read`；不需要任何 secret。branch protection 的必需审阅或检查仍然有效（GitHub 拒绝时记 `merge_failed:<状态码>`）；`github.token` 可以合并改了 workflow 文件的 PR（2026-12-21 实测，AuronChoo/agents#280），这类 PR 不会因为 token 权限而被挡；L3 默认仍贴审批标签、不自动合并。fork PR 上的 `pull_request` 运行只有只读 token，贴标会记警告；定时运行会补上。每行输出：`review-loop-auto-merge: pr=N head=<12 位> tier=Lx labels=+<加> -<摘> result=merged|skip:<原因>|merge_failed:<状态码>|dry_run_would_merge|label_only_would_merge|read_failed`。
 
 ### 实测（验收）
 
