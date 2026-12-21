@@ -497,6 +497,43 @@ def _merge_commit(gh, repo, pr, head, method):
     return "merge_failed:200", None
 
 
+HEAD_REF_MAX = 255
+
+
+def _delete_head_branch(gh, repo, facts, merged_head):
+    """After a merge, delete the PR's head branch (opt-in, delete_head_branch). Returns the outcome:
+    deleted, gone (already deleted), kept:<why> or failed:<status>. GitHub's own "delete head branches"
+    setting does not act on a merge made with github.token, so the gate deletes the branch itself.
+    Only a branch of this repository is deleted, never the base or default branch, and only while it
+    still points at the merged head: a push after the merge keeps the branch."""
+    ref = facts.get("head_ref")
+    if facts.get("from_fork") is not False:
+        return "kept:fork"
+    if (not isinstance(ref, str) or not ref or len(ref) > HEAD_REF_MAX or ".." in ref
+            or ref.startswith("/") or ref.endswith("/") or any(c in ref for c in "\x00\n\r ~^:?*[\\")):
+        return "kept:bad_ref"
+    if ref in (facts.get("base_ref"), facts.get("default_branch")):
+        return "kept:base_branch"
+    quoted = urllib.parse.quote(ref, safe="/")
+    try:
+        current = gh.get("/repos/%s/git/ref/heads/%s" % (repo, quoted))
+    except ApiError as exc:
+        return "gone" if exc.status == 404 else "failed:%s" % (exc.status if isinstance(exc.status, int) else "none")
+    except Exception:  # no message, it may echo request data
+        return "failed:none"
+    obj = current.get("object") if isinstance(current, dict) else None
+    sha = obj.get("sha") if isinstance(obj, dict) else None
+    if not (isinstance(sha, str) and isinstance(merged_head, str) and sha.lower() == merged_head.lower()):
+        return "kept:moved"
+    try:
+        gh.delete("/repos/%s/git/refs/heads/%s" % (repo, quoted))
+    except ApiError as exc:
+        return "gone" if exc.status in (404, 422) else "failed:%s" % (exc.status if isinstance(exc.status, int) else "none")
+    except Exception:
+        return "failed:none"
+    return "deleted"
+
+
 def _ensure_files(gh, facts, repo, pr):
     """gather_pr skips the file list of a draft; the labels need it anyway."""
     if isinstance(facts.get("files"), list) or facts.get("pr_state") != "open":
@@ -559,6 +596,7 @@ def cmd_auto_merge(args, env, http):
     method = dependabot_merge.parse_merge_method(env.get("REVIEW_LOOP_MERGE_METHOD") or "squash")
     dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true"
     do_merge = env.get("REVIEW_LOOP_MERGE", "true") != "false"
+    delete_head = env.get("REVIEW_LOOP_DELETE_HEAD_BRANCH") == "true"
     create = env.get("REVIEW_LOOP_CREATE_LABELS", "true") != "false"
     own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
     gh = GitHub(env, http)
@@ -618,6 +656,11 @@ def cmd_auto_merge(args, env, http):
                     warnings += 1
                     print("%s: warning: pr=%s merge summary not posted (%s)" % (AUTO_MERGE_PREFIX, pr, exc.status))
                 _append(env.get("GITHUB_STEP_SUMMARY"), "\n#### PR #%s\n\n%s\n" % (pr, summary))
+                if delete_head:
+                    outcome = _delete_head_branch(gh, repo, facts, head)
+                    if outcome.startswith("failed:"):
+                        warnings += 1
+                    print("%s: pr=%s head branch %s" % (AUTO_MERGE_PREFIX, pr, outcome))
         rows.append((pr, head[:12] or "-", "L%d" % verdict["tier"], label_note, result))
     lines = ["| PR | head | tier | labels | result |", "|---|---|---|---|---|"]
     lines += ["| #%s | `%s` | %s | `%s` | `%s` |" % row for row in rows]

@@ -196,14 +196,17 @@ def _str_or_none(value):
 
 
 def identity_facts(pr):
-    """Author (API user login and type), base branch and the repository default branch. None-safe."""
+    """Author (API user login and type), head and base branch names and the repository default branch. None-safe."""
     user = pr.get("user")
     user = user if isinstance(user, dict) else {}
     base = pr.get("base")
     base = base if isinstance(base, dict) else {}
     base_repo = base.get("repo")
     base_repo = base_repo if isinstance(base_repo, dict) else {}
+    head = pr.get("head")
+    head = head if isinstance(head, dict) else {}
     return {
+        "head_ref": _str_or_none(head.get("ref")),
         "author": {"login": _str_or_none(user.get("login")), "type": _str_or_none(user.get("type"))},
         "base_ref": _str_or_none(base.get("ref")),
         "default_branch": _str_or_none(base_repo.get("default_branch")),
