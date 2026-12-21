@@ -554,6 +554,7 @@ def cmd_auto_merge(args, env, http):
         l0_paths=env.get("REVIEW_LOOP_L0_PATHS") or "",
         l1_paths=env.get("REVIEW_LOOP_L1_PATHS") or "",
         l2_paths=env.get("REVIEW_LOOP_L2_PATHS") or "",
+        merge_l3=env.get("REVIEW_LOOP_MERGE_L3") == "true",
     )
     method = dependabot_merge.parse_merge_method(env.get("REVIEW_LOOP_MERGE_METHOD") or "squash")
     dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true"

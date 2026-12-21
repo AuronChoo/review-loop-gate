@@ -5,7 +5,7 @@ name: Review Loop Auto Merge
 # (workflows, gate rules, migrations, public API / auth contracts, deploy, IaC, secrets, billing,
 # firmware, the caller's l3_paths, a file outside the caller's l0/l1/l2_paths allowlists when they
 # are set, or a risk:L3 label) gets the approval label and is never merged
-# here. Rules: ops/review-loop-gate/review_loop_gate/path_rules.json. Every merge pins the evaluated
+# here, unless the caller sets merge_l3 (then L3 merges under the same conditions). Rules: ops/review-loop-gate/review_loop_gate/path_rules.json. Every merge pins the evaluated
 # head SHA and is followed by a summary comment on the PR. No secrets.
 
 on:
@@ -67,6 +67,10 @@ on:
         description: Merge ready PRs. Off means label only.
         type: boolean
         default: true
+      merge_l3:
+        description: Also merge L3 PRs by themselves under the same conditions. Off means an L3 PR gets the approval label and waits for a human.
+        type: boolean
+        default: false
       block_on:
         description: p1 (only an unresolved Codex P1 blocks) or any (also any unresolved Codex finding).
         type: string
@@ -175,6 +179,7 @@ jobs:
           REVIEW_LOOP_HOLD_LABELS: ${{ inputs.hold_labels }}
           REVIEW_LOOP_CREATE_LABELS: ${{ inputs.create_labels }}
           REVIEW_LOOP_MERGE: ${{ inputs.merge }}
+          REVIEW_LOOP_MERGE_L3: ${{ inputs.merge_l3 }}
           REVIEW_LOOP_BLOCK_ON: ${{ inputs.block_on }}
           REVIEW_LOOP_MERGE_METHOD: ${{ inputs.merge_method }}
           REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}

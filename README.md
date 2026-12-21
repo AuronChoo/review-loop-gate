@@ -211,7 +211,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 | 等级 | 例子 | 处理 |
 |---|---|---|
 | L0／L1／L2（一般） | 文档、测试、一般跨模块功能、重构、dev 脚本、业务代码 | 贴 `auto-merge`；条件满足时自动合并，合并后在 PR 上发摘要 |
-| L3 | `.github/workflows/`、gate 规则、DB migration、公开 API／认证契约、生产部署、Terraform／IAM、密钥、费用、固件烧录，以及调用方 `l3_paths` | 贴审批标签（`approval_label`）；从不自动合并 |
+| L3 | `.github/workflows/`、gate 规则、DB migration、公开 API／认证契约、生产部署、Terraform／IAM、密钥、费用、固件烧录，以及调用方 `l3_paths` | 贴审批标签（`approval_label`）；从不自动合并。调用方设 `merge_l3: true` 时，按一般等级处理（见下文） |
 
 混合 PR（同时改一般文件与 L3 路径）按 L3 处理。Dependabot PR 仍由 `review-loop-dependabot-merge.yml` 按它自己的规则合并（作者与 commit 来源校验）；本 job 只给它贴标，不合并（`skip:dependabot_pr`）。
 
@@ -220,7 +220,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 以下全部成立才合并，否则记 `skip:<原因>`（每个 PR 一行，`reasons` 全部列出，第一个写进结果）：
 
 - PR open、不是 fork、不是 draft、head 是完整 SHA、base 是默认分支、`mergeable` 为 true。
-- 等级不是 L3（`tier_l3`）；PR 上没有审批标签（`approval_label`）；没有 `hold_labels` 中的标签（`hold_label`，默认 `do-not-merge,needs-decision,blocked,hold,wip`，不分大小写）。
+- 等级不是 L3（`tier_l3`；调用方设 `merge_l3: true` 时不检查这一项）；PR 上没有审批标签（`approval_label`）；没有 `hold_labels` 中的标签（`hold_label`，默认 `do-not-merge,needs-decision,blocked,hold,wip`，不分大小写）。
 - **没有待决项**（`open_decision_items`）：PR 正文里没有未勾选的任务项（`- [ ]`、`* [ ]`、`1. [ ]`，HTML 注释与代码块里的不算，PR 模板的风险分级选项框也不算，见下文）。要把待决事项挂在 PR 上，就写成未勾选的任务项或贴 hold 标签。
 - 恰好一条 Codex 状态标记，`completed` 且针对当前 head；Codex 审过的不同 commit 数不超过该等级的轮数上限（`over_round_cap`）。
 - **CI 绿**（`none`、`pending`、`unknown`、`red` 都不算；没有 CI 的 repo 永远不会自动合并）。
@@ -253,6 +253,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - 合并判断**只看分级，不看标签**：标签缺失、被人摘掉或手工加上 `auto-merge` 都不会让 L3 PR 被合并；手工加上审批标签则会挡住合并。
 - **标签不存在时**：先 `GET /repos/{repo}/labels/{name}`；404 且 `create_labels: true`（默认）时用固定颜色与说明创建；创建被拒（例如 token 没有权限）或 `create_labels: false` 时打印 `warning: label ... not applied`，跳过这一个标签，继续处理（不让 `POST /issues/{n}/labels` 隐式建标签）。选择「能建就建，不能建就警告继续」的原因：标签只是给人看的，合并判断不依赖它，所以缺标签不该让 gate 失败或挡住其他 PR；而自动创建让新接入的 repo 不需要人工预建标签。标签读写的任何错误都不会让 job 失败，只计入汇总行的 `label_warnings`。
 - 审批标签的名字是调用方输入（模板只用通用默认值）；要用特定的人名标签，在调用方填 `approval_label`。
+- `merge_l3`（默认 `false`）：设为 `true` 时，L3 PR 也按上面的条件自动合并。它贴 `auto-merge` 标签，不贴审批标签。人手工贴审批标签或 hold 标签，仍会挡住合并。改了 workflow 文件的 PR，GitHub 不让 `github.token` 合并（记 `merge_failed:<状态码>`），仍要人合并。用 `merge_l3` 时，把 sweep 的 `approval_tiers` 设成 `""`，sweep 就不再对 L3 发 `approval_needed`。
 
 ### 路径规则
 
