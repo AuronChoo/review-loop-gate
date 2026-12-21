@@ -186,7 +186,7 @@ gate 的可选输入 `quiet_authors`（逗号分隔的 GitHub login，最多 20 
 - 去重与上限：每发出一个事件（POST 2xx 之后）在 PR head 写一个 commit status，context 为 `review-loop/sweep-<slot>`，description 为 `event_id`。新 head 从零开始。`event_id` 由 repo、PR、head、slot、第几次决定，两个并发运行算出同一个 id，接收端去重。gate 的 CI 判断忽略 `review-loop/` 开头的 status。
 - 不会成环：sweep 只读 PR、只写 commit status；commit status 不会触发调用方的 workflow；sweep 自己从不留言、不重新触发 Codex 或 CI。
 - 阈值（`thresholds` 输入，`key=整数` 逗号分隔，越界即失败）：`codex_wait_minutes=45`、`findings_hours=3`、`ci_red_hours=3`、`ci_stuck_hours=6`、`conflict_hours=6`、`ready_hours=4`、`draft_hours=48`、`remind_every_hours=12`、`max_reminders=2`、`max_events=20`（每次运行最多发几个，其余下次）、`dependabot_response_hours=6`（1–168）、`dependabot_stale_days=30`（1–365）、`max_total_lines=0`（1–99999）、`max_fix_round_lines=0`（1–99999）、`max_new_files_per_round=0`（1–200）、`nonconverging_rounds=0`（2–10）。这四个断路器阈值也接受 `0`，即关闭。讨论过的取值（`max_total_lines=600`、`max_fix_round_lines=150`、`max_new_files_per_round=3`、`nonconverging_rounds=2`）不是默认值；要用的 repo 自己在 `thresholds` 里设。
-- open PR 超过 50 个时按创建顺序分成每组 50 个的窗口，本次处理第 `(当前 Unix 秒 // 3600) % 窗口数` 组，`dropped_prs` 只计本组以外的 PR。每小时运行一次时，连续「窗口数」个小时内每个 open PR 都会被处理一次；运行间隔与窗口数有公因数（例如每 2 小时运行、2 个窗口）时有的窗口轮不到，所以 open PR 超过 50 个的 repo 应每小时运行。
+- open PR 超过 50 个时按创建顺序分成每组 50 个的窗口，本次处理第 `运行序号 % 窗口数` 组，`dropped_prs` 只计本组以外的 PR。运行序号是调用方 sweep workflow 的 `GITHUB_RUN_NUMBER`：每次运行（定时或手动）加 1，重跑（re-run）不变。所以不论定时间隔多长、中间有没有手动触发，连续「窗口数」次运行内每个 open PR 都会被处理一次。没有 `GITHUB_RUN_NUMBER`（例如本地试跑）时改用 `当前 Unix 秒 // 3600`，这时只有每小时运行才能轮到每个窗口。
 - 权限与 gate 相同，唯一写权限是 `statuses: write`。Plan 一步不拿任何 webhook secret；Deliver 一步投递前再读一次 PR，head 变了或 PR 关了就不发。单个 PR 读取或投递出错只记一笔，不影响其他 PR（job 最后标红）。「head 推上来的时间」取 commit 的 committer 时间与该 head 第一个 check run 开始时间中较晚者（rebase 或 cherry-pick 会保留旧的 committer 时间）。
 - `own_workflows` 默认 `Review Loop,Review Loop Sweep,Dependabot Merge,Auto Merge`：gate、sweep、Dependabot 合并与自动合并四个 workflow 都不算 CI。四个可复用 workflow 的默认值相同；只升其中一个的调用方，在没有其他 CI 的 repo 上会一直是 `ci_pending`，所以要一起升。
 - 本地试跑：`GITHUB_REPOSITORY=<owner/name> GH_TOKEN=<只读 token> REVIEW_LOOP_OWNER=<OWNER_SLUG> python3 run_gate.py sweep-plan --out plan.json`，只读，不发任何东西。
@@ -230,7 +230,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 | 等级 | 例子 | 处理 |
 |---|---|---|
 | L0／L1／L2（一般） | 文档、测试、一般跨模块功能、重构、dev 脚本、业务代码 | 贴 `auto-merge`；条件满足时自动合并，合并后在 PR 上发摘要 |
-| L3 | `.github/workflows/`、gate 规则、DB migration、公开 API／认证契约、生产部署、Terraform／IAM、密钥、费用、固件烧录，以及调用方 `l3_paths` | 贴审批标签（`approval_label`）；从不自动合并 |
+| L3 | `.github/workflows/`、gate 规则、DB migration、公开 API／认证契约、生产部署、Terraform／IAM、密钥、费用、固件烧录，以及调用方 `l3_paths` | 贴审批标签（`approval_label`）；从不自动合并。调用方设 `merge_l3: true` 时，按一般等级处理（见下文） |
 
 混合 PR（同时改一般文件与 L3 路径）按 L3 处理。Dependabot PR 仍由 `review-loop-dependabot-merge.yml` 按它自己的规则合并（作者与 commit 来源校验）；本 job 只给它贴标，不合并（`skip:dependabot_pr`）。
 
@@ -239,7 +239,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 以下全部成立才合并，否则记 `skip:<原因>`（每个 PR 一行，`reasons` 全部列出，第一个写进结果）：
 
 - PR open、不是 fork、不是 draft、head 是完整 SHA、base 是默认分支、`mergeable` 为 true。
-- 等级不是 L3（`tier_l3`）；PR 上没有审批标签（`approval_label`）；没有 `hold_labels` 中的标签（`hold_label`，默认 `do-not-merge,needs-decision,blocked,hold,wip`，不分大小写）。
+- 等级不是 L3（`tier_l3`；调用方设 `merge_l3: true` 时不检查这一项）；PR 上没有审批标签（`approval_label`）；没有 `hold_labels` 中的标签（`hold_label`，默认 `do-not-merge,needs-decision,blocked,hold,wip`，不分大小写）。
 - **没有待决项**（`open_decision_items`）：PR 正文里没有未勾选的任务项（`- [ ]`、`* [ ]`、`1. [ ]`，HTML 注释与代码块里的不算，PR 模板的风险分级选项框也不算，见下文）。要把待决事项挂在 PR 上，就写成未勾选的任务项或贴 hold 标签。
 - 恰好一条 Codex 状态标记，`completed` 且针对当前 head；Codex 审过的不同 commit 数不超过该等级的轮数上限（`over_round_cap`）。
 - **CI 绿**（`none`、`pending`、`unknown`、`red` 都不算；没有 CI 的 repo 永远不会自动合并）。
@@ -272,6 +272,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - 合并判断**只看分级，不看标签**：标签缺失、被人摘掉或手工加上 `auto-merge` 都不会让 L3 PR 被合并；手工加上审批标签则会挡住合并。
 - **标签不存在时**：先 `GET /repos/{repo}/labels/{name}`；404 且 `create_labels: true`（默认）时用固定颜色与说明创建；创建被拒（例如 token 没有权限）或 `create_labels: false` 时打印 `warning: label ... not applied`，跳过这一个标签，继续处理（不让 `POST /issues/{n}/labels` 隐式建标签）。选择「能建就建，不能建就警告继续」的原因：标签只是给人看的，合并判断不依赖它，所以缺标签不该让 gate 失败或挡住其他 PR；而自动创建让新接入的 repo 不需要人工预建标签。标签读写的任何错误都不会让 job 失败，只计入汇总行的 `label_warnings`。
 - 审批标签的名字是调用方输入（模板只用通用默认值）；要用特定的人名标签，在调用方填 `approval_label`。
+- `merge_l3`（默认 `false`）：设为 `true` 时，L3 PR 也按上面的条件自动合并。它贴 `auto-merge` 标签，不贴审批标签。人手工贴审批标签或 hold 标签，仍会挡住合并。改了 workflow 文件的 PR，GitHub 不让 `github.token` 合并（记 `merge_failed:<状态码>`），仍要人合并。用 `merge_l3` 时，把 sweep 的 `approval_tiers` 设成 `""`，sweep 就不再对 L3 发 `approval_needed`。
 
 ### 路径规则
 
@@ -304,7 +305,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 
 ### 接入
 
-复制 `examples/auto-merge-caller.yml` 到调用方 repo 的 `.github/workflows/auto-merge.yml`，按完整 SHA 钉住 `uses:` 与 `gate_ref`，填 `<CI_WORKFLOW_NAME>`、`l3_paths`、`approval_label`，以及可选的 `l0_paths`／`l1_paths`／`l2_paths`（不用就填 `""`）。workflow 名保持 `Auto Merge`（在 `own_workflows` 默认值里）。触发：PR 事件（含 `edited`、`labeled`、`unlabeled`，正文或标签变化立即重算）、Codex 留言、CI 完成、每小时的 `schedule`（`pr_number` 为空时按与 sweep 相同的窗口规则每次处理 50 个 open PR：窗口号是 `(当前 Unix 秒 // 3600) % 窗口数`，所以 open PR 超过 50 个的 repo 必须每小时运行，否则有的窗口永远轮不到）、手动 `workflow_dispatch`（`dry_run` 只评估，不写标签不合并）。`merge: false` 只贴标不合并，适合先观察。同时把 sweep 的 `approval_tiers` 改成 `L3`（L2 不再等人），并给 sweep 填同样的 `l3_paths`。
+复制 `examples/auto-merge-caller.yml` 到调用方 repo 的 `.github/workflows/auto-merge.yml`，按完整 SHA 钉住 `uses:` 与 `gate_ref`，填 `<CI_WORKFLOW_NAME>`、`l3_paths`、`approval_label`，以及可选的 `l0_paths`／`l1_paths`／`l2_paths`（不用就填 `""`）。workflow 名保持 `Auto Merge`（在 `own_workflows` 默认值里）。触发：PR 事件（含 `edited`、`labeled`、`unlabeled`，正文或标签变化立即重算）、Codex 留言、CI 完成、每小时的 `schedule`（`pr_number` 为空时每次处理一个 50 个 open PR 的窗口。窗口号是 `(当前 Unix 秒 // 3600) % 窗口数`，与 sweep 的运行序号规则不同：本 workflow 的运行序号也随 PR 事件增加，不能用来轮替。所以 open PR 超过 50 个的 repo 必须每小时运行，否则有的窗口永远轮不到）、手动 `workflow_dispatch`（`dry_run` 只评估，不写标签不合并）。`merge: false` 只贴标不合并，适合先观察。同时把 sweep 的 `approval_tiers` 改成 `L3`（L2 不再等人），并给 sweep 填同样的 `l3_paths`。
 
 权限：`actions: read`、`checks: read`、`contents: write`、`issues: write`（建标签、发摘要）、`pull-requests: write`、`statuses: read`；不需要任何 secret。branch protection 的必需审阅或检查仍然有效（GitHub 拒绝时记 `merge_failed:<状态码>`）；改了 workflow 文件的 PR，`github.token` 本来也合并不了。fork PR 上的 `pull_request` 运行只有只读 token，贴标会记警告；定时运行会补上。每行输出：`review-loop-auto-merge: pr=N head=<12 位> tier=Lx labels=+<加> -<摘> result=merged|skip:<原因>|merge_failed:<状态码>|dry_run_would_merge|label_only_would_merge|read_failed`。
 

@@ -192,6 +192,14 @@ class SensitiveAndRules(unittest.TestCase):
         f = facts([meta("docs/reviews/a.md")], labels=["risk:L3"])
         self.assertEqual(verdict(f)["reason"], "tier_l3")
 
+    def test_merge_l3_does_not_widen_tier1(self):
+        cfg = am.Config(tier1_classes="docs,tests", merge_l3=True)
+        v = verdict(facts([meta("docs/reviews/a.md"), meta("src/cart.py", status="modified")]), cfg)
+        self.assertEqual(v["decision"], "skip")
+        self.assertIn("tier1_path_not_allowed", v["reasons"])
+        v = verdict(facts([meta("tests/test_a.py", patch=PATCH_SKIP)]), cfg)
+        self.assertIn("tier1_test_skip_marker", v["reasons"])
+
     def test_unknown_file_meta_holds(self):
         f = facts([meta("docs/reviews/a.md")])
         del f["file_meta"]

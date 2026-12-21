@@ -501,7 +501,7 @@ class RoundCapWaitsForCi(unittest.TestCase):
 
 
 class RotatingWindow(unittest.TestCase):
-    """B3: more than MAX_OPEN_PRS open PRs rotate through hourly windows instead of starving the newest."""
+    """B3: more than MAX_OPEN_PRS open PRs rotate through windows instead of starving the newest."""
 
     @staticmethod
     def lister(count):
@@ -513,27 +513,101 @@ class RotatingWindow(unittest.TestCase):
 
         return get
 
+    def covered(self, count, rotations):
+        """Union of the windows that open_prs picks for each rotation value, checked per run."""
+        get = self.lister(count)
+        seen = set()
+        for rotation in rotations:
+            nums, dropped = sweep_facts.open_prs(get, REPO, rotation=rotation)
+            self.assertLessEqual(len(nums), sweep_facts.MAX_OPEN_PRS)
+            self.assertEqual(dropped, count - len(nums))
+            seen.update(nums)
+        return seen
+
     def test_120_prs_covered_once_per_cycle(self):
         get = self.lister(120)
-        start = NOW - NOW % (3 * H) + 2 * H  # any three consecutive hours make one cycle
         seen = []
-        for hour in range(3):
-            nums, dropped = sweep_facts.open_prs(get, REPO, now=start + hour * H + 59 * 60)
+        for rotation in range(41, 44):  # any three consecutive counter values make one cycle
+            nums, dropped = sweep_facts.open_prs(get, REPO, rotation=rotation)
             self.assertLessEqual(len(nums), sweep_facts.MAX_OPEN_PRS)
             self.assertEqual(dropped, 120 - len(nums))
             seen.extend(nums)
-        self.assertEqual(len(seen), 120)
         self.assertEqual(sorted(seen), list(range(1, 121)))
-        # the next hour starts the cycle again
-        again, _ = sweep_facts.open_prs(get, REPO, now=start + 3 * H)
-        first, _ = sweep_facts.open_prs(get, REPO, now=start)
+        # the next value starts the cycle again
+        again, _ = sweep_facts.open_prs(get, REPO, rotation=44)
+        first, _ = sweep_facts.open_prs(get, REPO, rotation=41)
         self.assertEqual(again, first)
 
+    def sweep_rotations(self, hours, first_run=1, run_number=True):
+        """Rotation counters that cmd_sweep_plan derives for runs at the given Unix hours."""
+        out = []
+        for i, hour in enumerate(hours):
+            env = {"GITHUB_RUN_NUMBER": str(first_run + i)} if run_number else {}
+            out.append(run_gate._run_rotation(env, hour * H + 23 * 60))
+        return out
+
+    def test_every_two_hours_reaches_both_windows(self):
+        """The B3 defect: a cron of every 2 hours always hit window 0 of 2 under the Unix-hour rule."""
+        even_hours = [NOW // H - (NOW // H) % 2 + 2 * k for k in range(4)]
+        hour_rule = self.covered(100, [h for h in even_hours])
+        self.assertEqual(hour_rule, set(range(1, 51)))  # the old rule starves PRs 51-100
+        self.assertEqual(self.covered(100, self.sweep_rotations(even_hours[:2])), set(range(1, 101)))
+        # every 6 hours with 3 windows had the same defect
+        six = [NOW // H - (NOW // H) % 6 + 6 * k for k in range(3)]
+        self.assertEqual(self.covered(150, self.sweep_rotations(six, first_run=7)), set(range(1, 151)))
+
+    def test_hourly_still_covers_every_window(self):
+        hours = [NOW // H + k for k in range(3)]
+        self.assertEqual(self.covered(120, self.sweep_rotations(hours)), set(range(1, 121)))
+        # outside GitHub Actions (no run number) the Unix hour still rotates an hourly schedule
+        self.assertEqual(self.covered(120, self.sweep_rotations(hours, run_number=False)), set(range(1, 121)))
+
+    def test_irregular_manual_runs_take_the_next_window(self):
+        hours = [NOW // H, NOW // H, NOW // H + 5, NOW // H + 6]  # two runs in one hour, then a gap
+        rotations = self.sweep_rotations(hours, first_run=200)
+        self.assertEqual([r % 2 for r in rotations], [0, 1, 0, 1])
+        self.assertEqual(self.covered(100, rotations[:2]), set(range(1, 101)))
+
+    def test_rerun_keeps_its_window(self):
+        env = {"GITHUB_RUN_NUMBER": "9", "GITHUB_RUN_ATTEMPT": "2"}
+        self.assertEqual(run_gate._run_rotation(env, NOW), 9)
+
+    def test_bad_run_number_falls_back_to_the_hour(self):
+        for raw in ("", " ", "x1", "-3", "1.5", "\u0663", "9" * 19):
+            self.assertEqual(run_gate._run_rotation({"GITHUB_RUN_NUMBER": raw}, NOW), NOW // H, raw)
+        self.assertEqual(run_gate._run_rotation({"GITHUB_RUN_NUMBER": " 12 "}, NOW), 12)
+
     def test_small_repo_unchanged(self):
-        nums, dropped = sweep_facts.open_prs(self.lister(50), REPO, now=NOW + 7 * H)
+        nums, dropped = sweep_facts.open_prs(self.lister(50), REPO, rotation=7)
         self.assertEqual((nums, dropped), (list(range(1, 51)), 0))
         nums, dropped = sweep_facts.open_prs(self.lister(3), REPO)
         self.assertEqual((nums, dropped), ([1, 2, 3], 0))
+
+    def test_without_rotation_the_first_window(self):
+        for rotation in (None, -1, True, 1.0, "1"):
+            nums, dropped = sweep_facts.open_prs(self.lister(120), REPO, rotation=rotation)
+            self.assertEqual((nums, dropped), (list(range(1, 51)), 70), rotation)
+
+    def test_sweep_plan_uses_the_run_number(self):
+        calls = []
+        real = run_gate.open_prs
+
+        def spy(api_get, repo, rotation=None):
+            calls.append(rotation)
+            return [], 0
+
+        run_gate.open_prs = spy
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            out = os.path.join(tmp.name, "plan.json")
+            with contextlib.redirect_stdout(io.StringIO()):
+                for number in ("31", "32"):
+                    run_gate.main(["sweep-plan", "--out", out], env=env(GITHUB_RUN_NUMBER=number), http=FakeGitHub())
+                run_gate.main(["sweep-plan", "--out", out], env=env(), http=FakeGitHub())
+        finally:
+            run_gate.open_prs = real
+            tmp.cleanup()
+        self.assertEqual(calls, [31, 32, NOW // H])
 
 
 def add_pr(gh, num, sha, user, created, comments=(), compare=None, committed=None):
