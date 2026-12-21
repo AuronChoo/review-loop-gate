@@ -106,6 +106,31 @@ class TierBoundaries(unittest.TestCase):
             self.assertNotIn("auto-merge", v["labels"][0])
         self.assertEqual(verdict(facts(), am.Config(default_tier="L3"))["tier"], 3)
 
+    def test_merge_l3_lets_l3_merge_with_the_auto_merge_label(self):
+        cfg = am.Config(merge_l3=True)
+        for f in (facts(labels=["risk:L3"]), facts(files=["db/migrations/0004.sql"]), facts(files=[".github/workflows/ci.yml"])):
+            v = verdict(f, cfg)
+            self.assertEqual((v["decision"], v["tier"], v["reason"]), ("merge", 3, am.READY), f)
+            self.assertIn("auto-merge", v["labels"][0])
+            self.assertNotIn("needs-approval", v["labels"][0])
+
+    def test_merge_l3_keeps_human_holds_and_other_conditions(self):
+        cfg = am.Config(merge_l3=True)
+        l3 = dict(labels=["risk:L3"])
+        self.assertEqual(reason(facts(labels=["risk:L3", "needs-approval"]), cfg), "approval_label")
+        self.assertEqual(reason(facts(labels=["risk:L3", "hold"]), cfg), "hold_label")
+        self.assertEqual(reason(facts(ci=model.CI_RED, **l3), cfg), "ci_red")
+        self.assertEqual(reason(facts(p1_open=1, **l3), cfg), "unresolved_p1")
+        self.assertEqual(reason(facts(comments=[{"actor": CODEX, "body": marker_body(sha=OLD)}], **l3), cfg), "codex_review_stale_head")
+        self.assertEqual(reason(facts(reviewed=["1" * 40, "2" * 40, "3" * 40, HEAD], **l3), cfg), "over_round_cap")
+        v = verdict(facts(labels=["risk:L3", "needs-approval"]), cfg)
+        self.assertNotIn("auto-merge", v["labels"][0])
+
+    def test_merge_l3_must_be_a_bool(self):
+        for bad in ("true", 1, None):
+            with self.assertRaises(am.ConfigError):
+                am.Config(merge_l3=bad)
+
     def test_label_cannot_lower_a_path_l3(self):
         v = verdict(facts(labels=["risk:L0"], files=["migrations/1.sql"]))
         self.assertEqual((v["decision"], v["tier"]), ("skip", 3))
@@ -464,6 +489,20 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(len(line), 1, self.out)
         return line[0].rsplit("result=", 1)[1]
 
+    def test_merge_l3_env_merges_an_l3_pr_and_says_so(self):
+        self.gh.add_pr(3, ["src/x.py", "migrations/0005_add.sql"], head="1" * 40)
+        self.assertEqual(self.run_it(REVIEW_LOOP_MERGE_L3="true"), 0)
+        self.assertEqual(self.gh.labels_on(3), ["auto-merge"])
+        self.assertEqual(self.result(3), "merged")
+        self.assertTrue(any("tier L3; the caller set merge_l3" in c[2]["body"] for c in self.gh.comments()), self.out)
+
+    def test_merge_l3_env_other_values_keep_l3_blocked(self):
+        for value in ("", "false", "TRUE", "1", "yes"):
+            self.gh = FakeGitHub()
+            self.gh.add_pr(3, ["migrations/0005_add.sql"], head="1" * 40)
+            self.assertEqual(self.run_it(REVIEW_LOOP_MERGE_L3=value), 0)
+            self.assertEqual(self.result(3), "skip:tier_l3", value)
+
     def test_field_test_l2_labeled_and_merged_l3_labeled_and_blocked(self):
         """The done_when field test: one ordinary L2 PR, one workflow PR, one migration PR."""
         self.gh.add_pr(1, ["src/cart.py", "tests/test_cart.py"])
@@ -691,7 +730,7 @@ class WorkflowFile(unittest.TestCase):
         run = text[text.index("        run: |\n          set -euo pipefail\n          args=(auto-merge)"):]
         self.assertNotIn("${{", run)
         for name in ("default_tier", "l3_paths", "l0_paths", "l1_paths", "l2_paths", "infra_paths", "auto_merge_label", "approval_label", "infra_label",
-                     "hold_labels", "create_labels", "merge", "block_on", "merge_method", "own_workflows", "dry_run", "pr_number"):
+                     "hold_labels", "create_labels", "merge", "merge_l3", "block_on", "merge_method", "own_workflows", "dry_run", "pr_number"):
             self.assertIn(": ${{ inputs.%s }}" % name, text, name)
 
     def test_caller_example_permissions_match(self):

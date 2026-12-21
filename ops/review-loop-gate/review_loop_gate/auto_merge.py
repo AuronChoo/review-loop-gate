@@ -7,6 +7,11 @@ branched off (base_state: update the base and rerun the gate first). An L3 PR (a
 the path rules (risk_paths), never from the labels this job writes, so a label that is missing,
 removed or added by hand can never let an L3 PR through.
 
+merge_l3 (caller input, default off): the caller lets L3 PRs merge by themselves under the same
+conditions as the other tiers. They get the auto-merge label, not the approval label. A human can
+still hold any PR by adding the approval label or a hold label. GitHub still refuses a
+github.token merge of a PR that changes a workflow file (merge_failed), so such a PR waits for a human.
+
 Labels (names are caller inputs): the infra label when an infra path is hit; the approval label on
 an L3 PR; the auto-merge label on any other PR. The approval label is never removed by this job
 (a human removes it), and while it is on a PR the PR is held and does not get the auto-merge label.
@@ -115,7 +120,11 @@ class Config(object):
         l0_paths="",
         l1_paths="",
         l2_paths="",
+        merge_l3=False,
     ):
+        if not isinstance(merge_l3, bool):
+            raise ConfigError("merge_l3 must be a bool")
+        self.merge_l3 = merge_l3
         tier = (default_tier or "L2").strip()
         m = re.match(r"\AL([0-3])\Z", tier)
         if m is None:
@@ -171,8 +180,9 @@ def plan_labels(facts, cfg, pr_tier, cls):
     add, remove = [], []
     if cls["infra"] and not _has(current, names["infra"]):
         add.append(names["infra"])
-    held = pr_tier == 3 or _has(current, names["approval"])
-    if pr_tier == 3 and not _has(current, names["approval"]):
+    l3_held = pr_tier == 3 and not cfg.merge_l3
+    held = l3_held or _has(current, names["approval"])
+    if l3_held and not _has(current, names["approval"]):
         add.append(names["approval"])
     if held:
         if _has(current, names["auto_merge"]):
@@ -249,7 +259,7 @@ def evaluate(facts, cfg):
         reasons.append("files_unknown")
     pr_tier, cls = tier(f, cfg)
     labels_now = _label_names(f)
-    if pr_tier == 3:
+    if pr_tier == 3 and not cfg.merge_l3:
         reasons.append("tier_l3")
     if _has(labels_now, cfg.labels["approval"]):
         reasons.append("approval_label")
@@ -322,7 +332,11 @@ def merge_summary(facts, verdict, merge_sha):
     hits = risk_paths.summarize(verdict["paths"]["hits"])
     lines = [
         SUMMARY_MARKER,
-        "**Auto-merged by the review loop** (tier L%d, not L3)." % verdict["tier"],
+        (
+            "**Auto-merged by the review loop** (tier L3; the caller set merge_l3)."
+            if verdict["tier"] == 3
+            else "**Auto-merged by the review loop** (tier L%d, not L3)." % verdict["tier"]
+        ),
         "",
         "- head: `%s`" % head[:12],
         "- merge commit: `%s`" % ((merge_sha or "unknown")[:12]),
