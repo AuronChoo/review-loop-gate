@@ -33,18 +33,20 @@ def epoch(value):
     return int(stamp.timestamp())
 
 
-def open_prs(api_get, repo, now=None):
-    """(PR numbers in this sweep's window, count outside it), oldest first.
+def open_prs(api_get, repo, rotation=None):
+    """(PR numbers in this run's window, count outside it), oldest first.
 
-    More than MAX_OPEN_PRS open PRs split into windows of MAX_OPEN_PRS; the window index is the sweep
-    hour modulo the window count, so hourly sweeps cover every open PR once per cycle instead of always
-    the oldest ones. Without `now` the first window is used.
+    More than MAX_OPEN_PRS open PRs split into windows of MAX_OPEN_PRS. The window index is
+    `rotation` modulo the window count, so a rotation counter that grows by one per run covers every
+    open PR once in "window count" consecutive runs, whatever the interval between runs. Without
+    `rotation` the first window is used.
     """
     items = paged(api_get, "/repos/%s/pulls?state=open&sort=created&direction=asc" % repo)
     nums = [p.get("number") for p in items if isinstance(p, dict)]
     nums = [n for n in nums if isinstance(n, int) and not isinstance(n, bool) and n > 0]
     windows = max(1, -(-len(nums) // MAX_OPEN_PRS))
-    index = (int(now) // 3600) % windows if isinstance(now, (int, float)) else 0
+    valid = isinstance(rotation, int) and not isinstance(rotation, bool) and rotation >= 0
+    index = rotation % windows if valid else 0
     window = nums[index * MAX_OPEN_PRS : (index + 1) * MAX_OPEN_PRS]
     return window, len(nums) - len(window)
 
