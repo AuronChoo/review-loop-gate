@@ -67,6 +67,10 @@ on:
         description: Merge ready PRs. Off means label only.
         type: boolean
         default: true
+      delete_head_branch:
+        description: After a merge, delete the PR's head branch (same repository only; one atomic updateRefs call with beforeOid = the merged head, so a branch moved by a later push is kept). GitHub's own setting does not act on a github.token merge.
+        type: boolean
+        default: false
       merge_l3:
         description: Also merge L3 PRs by themselves under the same conditions. Off means an L3 PR gets the approval label and waits for a human.
         type: boolean
@@ -180,6 +184,7 @@ jobs:
           REVIEW_LOOP_CREATE_LABELS: ${{ inputs.create_labels }}
           REVIEW_LOOP_MERGE: ${{ inputs.merge }}
           REVIEW_LOOP_MERGE_L3: ${{ inputs.merge_l3 }}
+          REVIEW_LOOP_DELETE_HEAD_BRANCH: ${{ inputs.delete_head_branch }}
           REVIEW_LOOP_BLOCK_ON: ${{ inputs.block_on }}
           REVIEW_LOOP_MERGE_METHOD: ${{ inputs.merge_method }}
           REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}

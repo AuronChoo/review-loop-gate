@@ -340,7 +340,7 @@ class LabelPlan(unittest.TestCase):
 # ---------------------------------------------------------------- end to end, against a fake GitHub
 
 
-def pr_payload(n, head=HEAD, user=None, labels=(), body="", draft=False):
+def pr_payload(n, head=HEAD, user=None, labels=(), body="", draft=False, ref="feature", head_repo=REPO):
     return {
         "number": n,
         "state": "open",
@@ -349,7 +349,7 @@ def pr_payload(n, head=HEAD, user=None, labels=(), body="", draft=False):
         "mergeable": True,
         "user": user or dict(HUMAN),
         "title": "Change",
-        "head": {"sha": head, "ref": "feature", "repo": {"full_name": REPO}},
+        "head": {"sha": head, "ref": ref, "repo": {"full_name": head_repo}},
         "base": {"ref": "main", "repo": {"full_name": REPO, "default_branch": "main"}},
         "merge_commit_sha": None,
         "updated_at": "2026-01-01T00:00:00Z",
@@ -366,10 +366,13 @@ class FakeGitHub(object):
         self.labels = set(existing_labels)
         self.label_create_code = 201
         self.put_code = 200
+        self.refs, self.ref_deletes, self.update_refs_error = {}, [], None
+        self.routes["/repos/%s" % REPO] = {"node_id": "R_repo", "full_name": REPO}
 
     def add_pr(self, n, files, previous=None, compare=None, **kw):
         pr = pr_payload(n, **kw)
         head = pr["head"]["sha"]
+        self.refs.setdefault(pr["head"]["ref"], head)
         self.listing.append(pr)
         file_items = [{"filename": f} for f in files]
         for item, prev in zip(file_items, previous or []):
@@ -408,6 +411,17 @@ class FakeGitHub(object):
         if (method, base) in self.fail:
             return self.fail[(method, base)], b""
         data = json.loads(body.decode("utf-8")) if body else None
+        if method == "POST" and path == "/graphql" and "updateRefs" in data["query"]:
+            (u,) = data["variables"]["updates"]
+            assert data["variables"]["repo"] == "R_repo" and u["afterOid"] == "0" * 40, data
+            name = u["name"][len("refs/heads/"):]
+            if self.update_refs_error:
+                return self.update_refs_error
+            if self.refs.get(name) != u["beforeOid"]:
+                return 200, json.dumps({"data": {"updateRefs": None}, "errors": [{"message": "refused"}]}).encode()
+            del self.refs[name]
+            self.ref_deletes.append(name)
+            return 200, json.dumps({"data": {"updateRefs": {"clientMutationId": None}}}).encode()
         if method == "POST" and path == "/graphql":
             page = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}
             return 200, json.dumps(page).encode("utf-8")
@@ -439,6 +453,13 @@ class FakeGitHub(object):
         if method == "POST" and m:
             self.posts.append(("comment", int(m.group(1)), data))
             return 201, b"{}"
+        assert not (method == "DELETE" and "/git/refs/" in base), "no non-atomic ref delete"
+        m = re.match(r"\A/repos/%s/git/ref/heads/(.+)\Z" % re.escape(REPO), base)
+        if m and method == "GET":
+            name = urllib.parse.unquote(m.group(1))
+            if name not in self.refs:
+                return 404, b""
+            return 200, json.dumps({"ref": "refs/heads/" + name, "object": {"sha": self.refs[name]}}).encode("utf-8")
         if method == "PUT":
             m = re.match(r"\A/repos/%s/pulls/([0-9]+)/merge\Z" % re.escape(REPO), path)
             assert m, path
@@ -488,6 +509,71 @@ class EndToEnd(unittest.TestCase):
         line = [l for l in self.out.splitlines() if " pr=%d head=" % n in l]
         self.assertEqual(len(line), 1, self.out)
         return line[0].rsplit("result=", 1)[1]
+
+    def test_delete_head_branch_after_merge(self):
+        self.gh.add_pr(1, ["src/cart.py"], ref="claude/x")
+        self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true"), 0)
+        self.assertEqual(self.result(1), "merged")
+        self.assertEqual(self.gh.ref_deletes, ["claude/x"])
+        self.assertIn("pr=1 head branch deleted", self.out)
+
+    def test_delete_head_branch_off_by_default_and_only_exact_true(self):
+        for value in (None, "", "false", "TRUE", "1"):
+            self.gh = FakeGitHub()
+            self.gh.add_pr(1, ["src/cart.py"], ref="claude/x")
+            kw = {} if value is None else {"REVIEW_LOOP_DELETE_HEAD_BRANCH": value}
+            self.assertEqual(self.run_it(**kw), 0)
+            self.assertEqual(self.result(1), "merged", value)
+            self.assertEqual(self.gh.ref_deletes, [], value)
+            self.assertNotIn("head branch", self.out)
+
+    def test_delete_head_branch_keeps_moved_base_and_unmerged(self):
+        self.gh.add_pr(1, ["src/cart.py"], ref="moved")
+        self.gh.refs["moved"] = "9" * 40  # someone pushed after the merge
+        self.gh.add_pr(2, ["src/b.py"], ref="main", head="2" * 40)
+        self.gh.add_pr(3, ["migrations/1.sql"], ref="l3", head="3" * 40)
+        self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true"), 0)
+        self.assertIn("pr=1 head branch kept:moved", self.out)
+        self.assertIn("pr=2 head branch kept:base_branch", self.out)
+        self.assertEqual(self.result(3), "skip:tier_l3")
+        self.assertNotIn("pr=3 head branch", self.out)
+        self.assertEqual(self.gh.ref_deletes, [])
+
+    def test_delete_head_branch_gone_and_failure_do_not_fail_the_job(self):
+        self.gh.add_pr(1, ["src/cart.py"], ref="already-gone")
+        del self.gh.refs["already-gone"]
+        self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true"), 0)
+        self.assertIn("pr=1 head branch gone", self.out)
+        # Refused (for example HTTP 422) while the branch still points at the head: a warning, never "gone".
+        for error, want in (((200, b'{"data": {"updateRefs": null}, "errors": [{"message": "x"}]}'), "failed:refused"),
+                            ((422, b""), "failed:422"), ((403, b""), "failed:403")):
+            self.gh = FakeGitHub()
+            self.gh.add_pr(2, ["src/b.py"], ref="refused", head="2" * 40)
+            self.gh.update_refs_error = error
+            self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true"), 0)
+            self.assertIn("pr=2 head branch %s" % want, self.out)
+            self.assertIn("refused", self.gh.refs)
+
+    def test_delete_head_branch_is_atomic_against_a_push_after_the_merge(self):
+        """The compare and the delete are one call: a branch moved at any time before it is kept."""
+        m = __import__("run_gate")
+        gh = FakeGitHub()
+        gh.refs["race"] = "9" * 40
+        f = {"head_ref": "race", "from_fork": False, "base_ref": "main", "default_branch": "main"}
+        self.assertEqual(m._delete_head_branch(m.GitHub(env(), gh), REPO, f, HEAD), "kept:moved")
+        self.assertEqual(gh.refs["race"], "9" * 40)
+        # No read-then-delete: the first ref operation is the conditional updateRefs call.
+        self.assertEqual([c for c in gh.calls if "/git/" in c[1] or c[1] == "/graphql"][0], ("POST", "/graphql"))
+
+    def test_delete_head_branch_never_for_bad_ref(self):
+        m = __import__("run_gate")
+        gh = FakeGitHub()
+        for ref in ("", "a..b", "/x", "x/", "a b", "x" * 256, None):
+            f = {"head_ref": ref, "from_fork": False, "base_ref": "main", "default_branch": "main"}
+            self.assertEqual(m._delete_head_branch(gh, REPO, f, HEAD), "kept:bad_ref", ref)
+        self.assertEqual(m._delete_head_branch(gh, REPO, {"head_ref": "x", "from_fork": True}, HEAD), "kept:fork")
+        self.assertEqual(m._delete_head_branch(gh, REPO, {"head_ref": "x"}, HEAD), "kept:fork")
+        self.assertEqual(gh.calls, [])
 
     def test_merge_l3_env_merges_an_l3_pr_and_says_so(self):
         self.gh.add_pr(3, ["src/x.py", "migrations/0005_add.sql"], head="1" * 40)
@@ -730,7 +816,7 @@ class WorkflowFile(unittest.TestCase):
         run = text[text.index("        run: |\n          set -euo pipefail\n          args=(auto-merge)"):]
         self.assertNotIn("${{", run)
         for name in ("default_tier", "l3_paths", "l0_paths", "l1_paths", "l2_paths", "infra_paths", "auto_merge_label", "approval_label", "infra_label",
-                     "hold_labels", "create_labels", "merge", "merge_l3", "block_on", "merge_method", "own_workflows", "dry_run", "pr_number"):
+                     "hold_labels", "create_labels", "merge", "merge_l3", "delete_head_branch", "block_on", "merge_method", "own_workflows", "dry_run", "pr_number"):
             self.assertIn(": ${{ inputs.%s }}" % name, text, name)
 
     def test_caller_example_permissions_match(self):
