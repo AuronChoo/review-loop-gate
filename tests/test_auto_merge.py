@@ -366,7 +366,8 @@ class FakeGitHub(object):
         self.labels = set(existing_labels)
         self.label_create_code = 201
         self.put_code = 200
-        self.refs, self.ref_deletes, self.ref_delete_code = {}, [], 204
+        self.refs, self.ref_deletes, self.update_refs_error = {}, [], None
+        self.routes["/repos/%s" % REPO] = {"node_id": "R_repo", "full_name": REPO}
 
     def add_pr(self, n, files, previous=None, compare=None, **kw):
         pr = pr_payload(n, **kw)
@@ -410,6 +411,17 @@ class FakeGitHub(object):
         if (method, base) in self.fail:
             return self.fail[(method, base)], b""
         data = json.loads(body.decode("utf-8")) if body else None
+        if method == "POST" and path == "/graphql" and "updateRefs" in data["query"]:
+            (u,) = data["variables"]["updates"]
+            assert data["variables"]["repo"] == "R_repo" and u["afterOid"] == "0" * 40, data
+            name = u["name"][len("refs/heads/"):]
+            if self.update_refs_error:
+                return self.update_refs_error
+            if self.refs.get(name) != u["beforeOid"]:
+                return 200, json.dumps({"data": {"updateRefs": None}, "errors": [{"message": "refused"}]}).encode()
+            del self.refs[name]
+            self.ref_deletes.append(name)
+            return 200, json.dumps({"data": {"updateRefs": {"clientMutationId": None}}}).encode()
         if method == "POST" and path == "/graphql":
             page = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}
             return 200, json.dumps(page).encode("utf-8")
@@ -441,17 +453,10 @@ class FakeGitHub(object):
         if method == "POST" and m:
             self.posts.append(("comment", int(m.group(1)), data))
             return 201, b"{}"
-        m = re.match(r"\A/repos/%s/git/refs?/heads/(.+)\Z" % re.escape(REPO), base)
-        if m and method in ("GET", "DELETE"):
+        assert not (method == "DELETE" and "/git/refs/" in base), "no non-atomic ref delete"
+        m = re.match(r"\A/repos/%s/git/ref/heads/(.+)\Z" % re.escape(REPO), base)
+        if m and method == "GET":
             name = urllib.parse.unquote(m.group(1))
-            if method == "DELETE":
-                assert "/git/refs/" in base, base
-                self.ref_deletes.append(name)
-                if self.ref_delete_code == 204 and name in self.refs:
-                    del self.refs[name]
-                    return 204, b""
-                return (self.ref_delete_code if self.ref_delete_code != 204 else 422), b""
-            assert "/git/ref/" in base, base
             if name not in self.refs:
                 return 404, b""
             return 200, json.dumps({"ref": "refs/heads/" + name, "object": {"sha": self.refs[name]}}).encode("utf-8")
@@ -537,11 +542,28 @@ class EndToEnd(unittest.TestCase):
     def test_delete_head_branch_gone_and_failure_do_not_fail_the_job(self):
         self.gh.add_pr(1, ["src/cart.py"], ref="already-gone")
         del self.gh.refs["already-gone"]
-        self.gh.add_pr(2, ["src/b.py"], ref="refused", head="2" * 40)
-        self.gh.ref_delete_code = 403
         self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true"), 0)
         self.assertIn("pr=1 head branch gone", self.out)
-        self.assertIn("pr=2 head branch failed:403", self.out)
+        # Refused (for example HTTP 422) while the branch still points at the head: a warning, never "gone".
+        for error, want in (((200, b'{"data": {"updateRefs": null}, "errors": [{"message": "x"}]}'), "failed:refused"),
+                            ((422, b""), "failed:422"), ((403, b""), "failed:403")):
+            self.gh = FakeGitHub()
+            self.gh.add_pr(2, ["src/b.py"], ref="refused", head="2" * 40)
+            self.gh.update_refs_error = error
+            self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true"), 0)
+            self.assertIn("pr=2 head branch %s" % want, self.out)
+            self.assertIn("refused", self.gh.refs)
+
+    def test_delete_head_branch_is_atomic_against_a_push_after_the_merge(self):
+        """The compare and the delete are one call: a branch moved at any time before it is kept."""
+        m = __import__("run_gate")
+        gh = FakeGitHub()
+        gh.refs["race"] = "9" * 40
+        f = {"head_ref": "race", "from_fork": False, "base_ref": "main", "default_branch": "main"}
+        self.assertEqual(m._delete_head_branch(m.GitHub(env(), gh), REPO, f, HEAD), "kept:moved")
+        self.assertEqual(gh.refs["race"], "9" * 40)
+        # No read-then-delete: the first ref operation is the conditional updateRefs call.
+        self.assertEqual([c for c in gh.calls if "/git/" in c[1] or c[1] == "/graphql"][0], ("POST", "/graphql"))
 
     def test_delete_head_branch_never_for_bad_ref(self):
         m = __import__("run_gate")

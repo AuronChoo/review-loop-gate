@@ -253,7 +253,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - 合并判断**只看分级，不看标签**：标签缺失、被人摘掉或手工加上 `auto-merge` 都不会让 L3 PR 被合并；手工加上审批标签则会挡住合并。
 - **标签不存在时**：先 `GET /repos/{repo}/labels/{name}`；404 且 `create_labels: true`（默认）时用固定颜色与说明创建；创建被拒（例如 token 没有权限）或 `create_labels: false` 时打印 `warning: label ... not applied`，跳过这一个标签，继续处理（不让 `POST /issues/{n}/labels` 隐式建标签）。选择「能建就建，不能建就警告继续」的原因：标签只是给人看的，合并判断不依赖它，所以缺标签不该让 gate 失败或挡住其他 PR；而自动创建让新接入的 repo 不需要人工预建标签。标签读写的任何错误都不会让 job 失败，只计入汇总行的 `label_warnings`。
 - 审批标签的名字是调用方输入（模板只用通用默认值）；要用特定的人名标签，在调用方填 `approval_label`。
-- `delete_head_branch`（默认 `false`）：设为 `true` 时，合并成功后删除 PR 的 head 分支。用 `github.token` 合并时，GitHub 的「自动删除 head 分支」设置不生效，所以由本 job 删除。只删同一 repo 的分支（fork 不删），不删 base 与默认分支；删除前重读分支，仍指向被合并的 head 才删（合并后有人再 push 就保留）。每个 PR 打印一行 `head branch deleted|gone|kept:<原因>|failed:<状态码>`；`failed` 计入 `label_warnings`，不影响 exit code。
+- `delete_head_branch`（默认 `false`）：设为 `true` 时，合并成功后删除 PR 的 head 分支。用 `github.token` 合并时，GitHub 的「自动删除 head 分支」设置不生效，所以由本 job 删除。只删同一 repo 的分支（fork 不删），不删 base 与默认分支。删除用一次原子的 GraphQL `updateRefs`（`beforeOid` = 被合并的 head）：分支只要被 push 移动过，GitHub 就拒绝，分支保留，所以合并后再 push 的提交不会丢。被拒后重读分支分类：确实不存在才记 `gone`，仍指向 head 记 `failed:refused`。每个 PR 打印一行 `head branch deleted|gone|kept:<原因>|failed:<状态码>`；`failed` 计入 `label_warnings`，不影响 exit code。
 - `merge_l3`（默认 `false`）：设为 `true` 时，L3 PR 也按上面的条件自动合并。它贴 `auto-merge` 标签，不贴审批标签。人手工贴审批标签或 hold 标签，仍会挡住合并。改了 workflow 文件的 PR，GitHub 不让 `github.token` 合并（记 `merge_failed:<状态码>`），仍要人合并。用 `merge_l3` 时，把 sweep 的 `approval_tiers` 设成 `""`，sweep 就不再对 L3 发 `approval_needed`。
 
 ### 路径规则

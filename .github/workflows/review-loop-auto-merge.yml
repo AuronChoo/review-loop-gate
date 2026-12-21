@@ -68,7 +68,7 @@ on:
         type: boolean
         default: true
       delete_head_branch:
-        description: After a merge, delete the PR's head branch (same repository only, and only while it still points at the merged head). GitHub's own setting does not act on a github.token merge.
+        description: After a merge, delete the PR's head branch (same repository only; one atomic updateRefs call with beforeOid = the merged head, so a branch moved by a later push is kept). GitHub's own setting does not act on a github.token merge.
         type: boolean
         default: false
       merge_l3:
