@@ -467,6 +467,11 @@ class FakeGitHub(object):
             code = self.put_code
             return code, (json.dumps({"merged": True, "sha": "f" * 40}).encode("utf-8") if code == 200 else b"")
         assert method == "GET", (method, path)
+        m = re.match(r"\A/repos/%s/pulls\?base=([^&]+)\Z" % re.escape(REPO), base)
+        if m:
+            name = urllib.parse.unquote(m.group(1))
+            open_prs = [p for p in self.listing if p["state"] == "open" and p["base"]["ref"] == name]
+            return 200, json.dumps(open_prs[:1]).encode("utf-8")
         if base == "/repos/%s/pulls?state=open" % REPO:
             data = self.listing
         elif base in self.routes:
@@ -553,6 +558,29 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true"), 0)
             self.assertIn("pr=2 head branch %s" % want, self.out)
             self.assertIn("refused", self.gh.refs)
+
+    def test_delete_head_branch_keeps_the_base_of_a_stacked_pr(self):
+        """PR 2 targets PR 1's head branch: deleting it could close PR 2, so the branch is kept."""
+        self.gh.add_pr(1, ["src/cart.py"], ref="feature/a")
+        stacked = self.gh.add_pr(2, ["src/b.py"], ref="feature-b", head="2" * 40, draft=True)
+        stacked["base"]["ref"] = "feature/a"
+        self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true"), 0)
+        self.assertEqual(self.result(1), "merged")
+        self.assertIn("pr=1 head branch kept:in_use", self.out)
+        self.assertEqual(self.gh.ref_deletes, [])
+        stacked_read = ("GET", "/repos/%s/pulls?base=feature%%2Fa&state=open&per_page=1" % REPO)
+        after = self.gh.calls[self.gh.calls.index(stacked_read):]
+        self.assertNotIn(("POST", "/graphql"), after)  # no updateRefs call
+
+    def test_delete_head_branch_keeps_the_branch_when_the_stacked_read_fails(self):
+        self.gh.add_pr(1, ["src/cart.py"], ref="claude/x")
+        self.gh.fail[("GET", "/repos/%s/pulls?base=claude%%2Fx" % REPO)] = 502
+        self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true"), 0)
+        self.assertEqual(self.result(1), "merged")
+        self.assertIn("pr=1 head branch failed:502", self.out)
+        self.assertIn("label_warnings=1", self.out)
+        self.assertEqual(self.gh.ref_deletes, [])
+        self.assertIn("claude/x", self.gh.refs)
 
     def test_delete_head_branch_is_atomic_against_a_push_after_the_merge(self):
         """The compare and the delete are one call: a branch moved at any time before it is kept."""
