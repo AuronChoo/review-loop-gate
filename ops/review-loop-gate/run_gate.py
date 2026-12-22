@@ -525,7 +525,8 @@ def _delete_head_branch(gh, repo, facts, merged_head):
     """After a merge, delete the PR's head branch (opt-in, delete_head_branch). Returns the outcome:
     deleted, gone (already deleted), kept:<why> or failed:<status>. GitHub's own "delete head branches"
     setting does not act on a merge made with github.token, so the gate deletes the branch itself.
-    Only a branch of this repository is deleted, never the base or default branch. The delete is one
+    Only a branch of this repository is deleted, never the base or default branch, and never a branch
+    that is the base of another open PR (kept:in_use; a stacked PR still needs it). The delete is one
     atomic GraphQL updateRefs call with beforeOid = the merged head: if a push moved the branch, even
     a moment before the call, GitHub refuses it and the branch is kept. A refused call is classified
     by reading the branch again; it is reported as gone only when the branch is really absent."""
@@ -540,6 +541,17 @@ def _delete_head_branch(gh, repo, facts, merged_head):
     head = merged_head.lower() if isinstance(merged_head, str) else ""
     if not FULL_SHA_RE.match(head) or head == ZERO_OID:
         return "kept:bad_head"
+    # A stacked PR (another open PR whose base is this branch) still needs the branch. A failed read keeps it.
+    try:
+        stacked = gh.get("/repos/%s/pulls?base=%s&state=open&per_page=1" % (repo, urllib.parse.quote(ref, safe="")))
+    except ApiError as exc:
+        return "failed:%s" % (exc.status if isinstance(exc.status, int) else "none")
+    except Exception:
+        return "failed:none"
+    if not isinstance(stacked, list):
+        return "failed:stacked_read"
+    if stacked:
+        return "kept:in_use"
     try:
         repo_id = gh.get("/repos/%s" % repo).get("node_id")
     except ApiError as exc:
