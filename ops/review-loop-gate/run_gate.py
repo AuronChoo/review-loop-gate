@@ -639,17 +639,21 @@ def cmd_branch_cleanup(args, env, http):
     if not isinstance(closed, list):
         raise ApiError("unexpected list payload")
     counts = {"checked": 0, "deleted": 0, "absent": 0, "moved": 0, "kept": 0, "failed": 0, "deferred": 0}
-    seen = set()
-    rows = []
+    # The most recently merged PR of a branch decides: an older one has an older head. The list is in
+    # update order, and a comment on an old PR moves it up, so pick by merged_at, not by list order.
+    newest = {}
     for pr in closed:
         found = _cleanup_candidate(pr, repo)
         if found is None:
             continue
-        facts, head = found
+        facts, _head = found
         ref = facts["head_ref"]
-        if facts["from_fork"] or not _ref_name_ok(ref) or ref in seen:
+        if facts["from_fork"] or not _ref_name_ok(ref):
             continue
-        seen.add(ref)  # the newest merged PR of a branch decides; an older one has an older head
+        if ref not in newest or pr["merged_at"] > newest[ref][0]["merged_at"]:
+            newest[ref] = (pr, found)
+    rows = []
+    for ref, (pr, (facts, head)) in newest.items():
         counts["checked"] += 1
         try:
             branch = gh.get("/repos/%s/branches/%s" % (repo, urllib.parse.quote(ref, safe="")))

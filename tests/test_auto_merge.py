@@ -956,6 +956,16 @@ class BranchCleanup(unittest.TestCase):
         self.assertEqual(self.gh.ref_deletes, ["reused"])
         self.assertIn("checked=1 deleted=1", self.out)
 
+    def test_the_latest_merge_decides_even_when_an_older_pr_was_updated_later(self):
+        older = merged_pr(1, "reused", head="1" * 40)
+        older["merged_at"] = "2026-12-01T00:00:00Z"
+        self.gh.closed.append(older)  # a later comment put the older PR first in the update order
+        self.left_behind(2, "reused", head="2" * 40)
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.gh.ref_deletes, ["reused"])
+        self.assertIn("pr=2 branch=reused deleted", self.out)
+        self.assertIn("checked=1 deleted=1 absent=0 moved=0", self.out)
+
     def test_dry_run_deletes_nothing(self):
         self.left_behind(1, "claude/x")
         self.assertEqual(self.run_it(REVIEW_LOOP_DRY_RUN="true"), 0)

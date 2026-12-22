@@ -305,7 +305,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 可复用 workflow `review-loop-branch-cleanup.yml`（子命令 `run_gate.py branch-cleanup`）删除已合并 PR 留下的 head 分支。它补上 `delete_head_branch` 当时保留的分支（`kept:in_use`、`failed:<状态码>`），也补上没开 `delete_head_branch` 时合并的 PR。可选，默认不启用。
 
 - 接入：在调用方的 sweep workflow 里加第二个 job（见 `examples/sweep-caller.yml` 的 `review-loop-branch-cleanup`），与 sweep 同一个定时。权限只要 `contents: write`、`pull-requests: read`；不需要 secret。sweep 本身的权限不变。
-- 范围：每次读最近更新的 100 个已关闭 PR。只看已合并的 PR；同一分支有多个已合并 PR 时，只看最新的那个。更早关闭的 PR 留下的分支不处理。
+- 范围：每次读最近更新的 100 个已关闭 PR。只看已合并的 PR；同一分支有多个已合并 PR 时，只看合并时间（`merged_at`）最晚的那个，不看列表顺序。更早关闭的 PR 留下的分支不处理。
 - 只删同时满足下列条件的分支：属于本 repo（fork 不删）；不是 base 或默认分支；没有受保护；仍指向合并时的 head（合并后再 push 过的分支不删）；没有 open PR 以它为 base 或 head。查询失败时保留。
 - 删除与 `delete_head_branch` 相同：一次原子的 GraphQL `updateRefs`（`beforeOid` = 合并时的 head）。
 - 每次运行最多删 20 个，其余记 `deferred`，下次再删。
