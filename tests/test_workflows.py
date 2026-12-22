@@ -1,4 +1,4 @@
-"""Text contracts of the 3 reusable workflows, the caller examples and the test workflow."""
+"""Text contracts of the reusable workflows, the caller examples and the test workflow."""
 
 import pathlib
 import re
@@ -8,7 +8,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 WF = ROOT / ".github" / "workflows"
 SECRETS = ("REVIEW_LOOP_WEBHOOK", "REVIEW_LOOP_WEBHOOK_KEY", "REVIEW_LOOP_SIGNING_KEY")
 SECRET_LINE = re.compile(r"^\s+([A-Z_]+): \$\{\{ secrets\.([A-Z_]+) \}\}$", re.M)
-REUSABLE = ("review-loop-gate.yml", "review-loop-sweep.yml", "review-loop-dependabot-merge.yml", "review-loop-auto-merge.yml")
+REUSABLE = ("review-loop-gate.yml", "review-loop-sweep.yml", "review-loop-dependabot-merge.yml", "review-loop-auto-merge.yml",
+            "review-loop-branch-cleanup.yml")
 # Example caller -> the secrets that it must pass, in order. The Dependabot merge takes none.
 EXAMPLES = {"caller.yml": SECRETS, "sweep-caller.yml": SECRETS, "dependabot-merge-caller.yml": (), "auto-merge-caller.yml": ()}
 # Every way to read a secret in an expression: secrets.NAME, secrets['NAME'], secrets[...], secrets.*
@@ -107,8 +108,16 @@ class ReusableWorkflowTests(unittest.TestCase):
         self.assertEqual(SECRET_READ.findall(text), [])
         self.assertNotRegex(text, r"(?m)^    secrets:")
 
+    def test_branch_cleanup_takes_no_secret_and_writes_only_contents(self):
+        text = read(WF / "review-loop-branch-cleanup.yml")
+        self.assertEqual(SECRET_READ.findall(text), [])
+        self.assertNotRegex(text, r"(?m)^    secrets:")
+        self.assertIn("    permissions:\n      contents: write\n      pull-requests: read\n    concurrency:", text)
+        self.assertEqual(re.findall(r"^\s+([a-z-]+): write\s*$", text, re.M), ["contents"])
+        self.assertIn("run_gate.py branch-cleanup\n", text)
+
     def test_own_workflows_defaults_agree(self):
-        for name in REUSABLE:
+        for name in REUSABLE[:4]:  # branch cleanup reads no CI, so it has no own_workflows input
             self.assertIn("default: Review Loop,Review Loop Sweep,Dependabot Merge,Auto Merge\n", read(WF / name), name)
 
     def test_no_reusable_workflow_prints_a_secret_value(self):

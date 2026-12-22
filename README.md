@@ -20,6 +20,7 @@
 | `examples/dependabot-merge-caller.yml` | 自动合并调用方示例 |
 | `.github/workflows/review-loop-auto-merge.yml` | 一般 PR（L0／L1／L2）按路径贴标与自动合并，L3 等人批准（仅 `workflow_call`，见下文） |
 | `examples/auto-merge-caller.yml` | 贴标与自动合并调用方示例 |
+| `.github/workflows/review-loop-branch-cleanup.yml` | 删除已合并 PR 留下的 head 分支（可选；仅 `workflow_call`，在 `examples/sweep-caller.yml` 里作为第二个 job，见下文） |
 | `ops/review-loop-gate/review_loop_gate/path_rules.json` | 路径规则（哪些路径算 L3、哪些贴 `infra`）的唯一数据源 |
 | `SECURITY.md` | 威胁模型、必要条件、剩余风险 |
 | `ops/review-loop-gate/` | gate 运行代码（`run_gate.py` 与 `review_loop_gate/`，只用 Python 标准库） |
@@ -253,7 +254,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - 合并判断**只看分级，不看标签**：标签缺失、被人摘掉或手工加上 `auto-merge` 都不会让 L3 PR 被合并；手工加上审批标签则会挡住合并。
 - **标签不存在时**：先 `GET /repos/{repo}/labels/{name}`；404 且 `create_labels: true`（默认）时用固定颜色与说明创建；创建被拒（例如 token 没有权限）或 `create_labels: false` 时打印 `warning: label ... not applied`，跳过这一个标签，继续处理（不让 `POST /issues/{n}/labels` 隐式建标签）。选择「能建就建，不能建就警告继续」的原因：标签只是给人看的，合并判断不依赖它，所以缺标签不该让 gate 失败或挡住其他 PR；而自动创建让新接入的 repo 不需要人工预建标签。标签读写的任何错误都不会让 job 失败，只计入汇总行的 `label_warnings`。
 - 审批标签的名字是调用方输入（模板只用通用默认值）；要用特定的人名标签，在调用方填 `approval_label`。
-- `delete_head_branch`（默认 `false`）：设为 `true` 时，合并成功后删除 PR 的 head 分支。用 `github.token` 合并时，GitHub 的「自动删除 head 分支」设置不生效，所以由本 job 删除。只删同一 repo 的分支（fork 不删），不删 base 与默认分支。另一个 open PR 以该分支为 base（堆叠 PR）时也不删，记 `kept:in_use`；查询失败时同样保留，记 `failed:<状态码>`。删除用一次原子的 GraphQL `updateRefs`（`beforeOid` = 被合并的 head）：分支只要被 push 移动过，GitHub 就拒绝，分支保留，所以合并后再 push 的提交不会丢。被拒后重读分支分类：确实不存在才记 `gone`，仍指向 head 记 `failed:refused`。每个 PR 打印一行 `head branch deleted|gone|kept:<原因>|failed:<状态码>`；`failed` 计入 `label_warnings`，不影响 exit code。
+- `delete_head_branch`（默认 `false`）：设为 `true` 时，合并成功后删除 PR 的 head 分支。用 `github.token` 合并时，GitHub 的「自动删除 head 分支」设置不生效，所以由本 job 删除。只删同一 repo 的分支（fork 不删），不删 base 与默认分支。另一个 open PR 以该分支为 base（堆叠 PR）或 head 时也不删，记 `kept:in_use`；查询失败时同样保留，记 `failed:<状态码>`。删除用一次原子的 GraphQL `updateRefs`（`beforeOid` = 被合并的 head）：分支只要被 push 移动过，GitHub 就拒绝，分支保留，所以合并后再 push 的提交不会丢。被拒后重读分支分类：确实不存在才记 `gone`，仍指向 head 记 `failed:refused`。每个 PR 打印一行 `head branch deleted|gone|kept:<原因>|failed:<状态码>`；`failed` 计入 `label_warnings`，不影响 exit code。这里保留下来的分支，由「合并后残留分支的清理」在之后的运行中删除。
 - `merge_l3`（默认 `false`）：设为 `true` 时，L3 PR 也按上面的条件自动合并。它贴 `auto-merge` 标签，不贴审批标签。人手工贴审批标签或 hold 标签，仍会挡住合并。除此之外没有别的东西挡 L3：`github.token` 可以合并改了 workflow 文件的 PR（2026-12-21 实测：AuronChoo/agents#280 改了 `.github/workflows/auto-merge.yml`，由本 job 合并）。所以开了 `merge_l3`，gate 可以修改并合并自己的调用方与 pin；要挡就贴 hold 或审批标签。用 `merge_l3` 时，把 sweep 的 `approval_tiers` 设成 `""`，sweep 就不再对 L3 发 `approval_needed`。
 
 ### 路径规则
@@ -298,6 +299,20 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 1. 开一个只改 `src/` 或文档的一般 PR：几分钟内被贴上 `auto-merge`；Codex 审完、CI 绿、无 P1、无待决项后自动合并，PR 上出现事后摘要。
 2. 开一个改 `.github/workflows/` 或 `migrations/` 的 PR：被贴上审批标签（和 `infra`，若命中），job 输出 `result=skip:tier_l3`，不会合并，直到人批准并手动合并。
 3. 想先不合并时，用 `workflow_dispatch` 勾 `dry_run`，或调用方设 `merge: false`。
+
+## 合并后残留分支的清理
+
+可复用 workflow `review-loop-branch-cleanup.yml`（子命令 `run_gate.py branch-cleanup`）删除已合并 PR 留下的 head 分支。它补上 `delete_head_branch` 当时保留的分支（`kept:in_use`、`failed:<状态码>`），也补上没开 `delete_head_branch` 时合并的 PR。可选，默认不启用。
+
+- 接入：在调用方的 sweep workflow 里加第二个 job（见 `examples/sweep-caller.yml` 的 `review-loop-branch-cleanup`），与 sweep 同一个定时。权限只要 `contents: write`、`pull-requests: read`；不需要 secret。sweep 本身的权限不变。
+- 范围：每次读最近更新的 100 个已关闭 PR。只看已合并的 PR；同一分支有多个已合并 PR 时，只看合并时间（`merged_at`）最晚的那个，不看列表顺序。更早关闭的 PR 留下的分支不处理。
+- 只删同时满足下列条件的分支：属于本 repo（fork 不删）；不是 base 或默认分支；没有受保护；仍指向合并时的 head（合并后再 push 过的分支不删）；没有 open PR 以它为 base 或 head。查询失败时保留。
+- 删除与 `delete_head_branch` 相同：一次原子的 GraphQL `updateRefs`（`beforeOid` = 合并时的 head）。
+- 每次运行最多删 20 个，其余记 `deferred`，下次再删。
+- 输出：每个处理过的分支一行 `review-loop-branch-cleanup: pr=N branch=<名称> deleted|gone|kept:<原因>|failed:<状态码>|would_delete`；最后一行是计数 `checked= deleted= absent= moved= kept= failed= deferred= dry_run=`。已经不存在（`absent`）或已移动（`moved`）的分支只计数，不逐行打印。
+- exit code：读已关闭 PR 列表失败是 1；其他失败只计入 `failed`，exit 0。
+- `dry_run: true` 只列出 `would_delete`，不删除。
+- 不适用：故意保留已合并分支的 repo（例如以 PR 合并的长期分支）。这类 repo 不要加这个 job，或先给要保留的分支开启 branch protection。
 
 ## 仓库设置
 
