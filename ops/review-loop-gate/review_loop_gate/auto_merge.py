@@ -9,8 +9,10 @@ removed or added by hand can never let an L3 PR through.
 
 merge_l3 (caller input, default off): the caller lets L3 PRs merge by themselves under the same
 conditions as the other tiers. They get the auto-merge label, not the approval label. A human can
-still hold any PR by adding the approval label or a hold label. GitHub still refuses a
-github.token merge of a PR that changes a workflow file (merge_failed), so such a PR waits for a human.
+still hold any PR by adding the approval label or a hold label. Nothing else holds an L3 PR:
+github.token can merge a PR that changes a workflow file (seen 2026-12-21, AuronChoo/agents#280,
+which changed .github/workflows/auto-merge.yml), so with merge_l3 the gate can change and merge
+its own caller and pin.
 
 Labels (names are caller inputs): the infra label when an infra path is hit; the approval label on
 an L3 PR; the auto-merge label on any other PR. The approval label is never removed by this job
