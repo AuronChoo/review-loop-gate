@@ -34,6 +34,7 @@
 - sweep 依赖 GitHub 的定时触发，可能延迟；repo 长期无活动时 GitHub 会停用定时 workflow。
 - 自动合并的 `contents: write`、`pull-requests: write`、`issues: write` 让 job 能合并 PR、改标签、建标签和留言；只在调用方 repo 内，且没有 secret。路径规则是启发式的：没有列出的高风险目录需要调用方在 `l3_paths` 里加上，否则按一般 PR 处理。
 - `actions: read` 让 job 能读调用方 repo 的 workflow 列表与运行记录（只读）。
+- 残留分支清理（可选 job）的 `contents: write` 让 job 能删除分支；只在调用方 repo 内，且没有 secret。只删已合并 PR 的 head 分支，且分支仍指向合并时的 head（原子 `updateRefs`，`beforeOid` 校验），所以合并后再 push 的提交不会丢。故意保留已合并分支的 repo 不要启用，或给这些分支开启 branch protection。
 
 ## 报告问题
 

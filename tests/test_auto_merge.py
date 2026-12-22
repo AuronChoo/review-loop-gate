@@ -367,6 +367,7 @@ class FakeGitHub(object):
         self.label_create_code = 201
         self.put_code = 200
         self.refs, self.ref_deletes, self.update_refs_error = {}, [], None
+        self.closed, self.protected = [], set()
         self.routes["/repos/%s" % REPO] = {"node_id": "R_repo", "full_name": REPO}
 
     def add_pr(self, n, files, previous=None, compare=None, **kw):
@@ -472,6 +473,22 @@ class FakeGitHub(object):
             name = urllib.parse.unquote(m.group(1))
             open_prs = [p for p in self.listing if p["state"] == "open" and p["base"]["ref"] == name]
             return 200, json.dumps(open_prs[:1]).encode("utf-8")
+        m = re.match(r"\A/repos/%s/pulls\?head=([^&]+)\Z" % re.escape(REPO), base)
+        if m:
+            owner, _, name = urllib.parse.unquote(m.group(1)).partition(":")
+            merged = {n for n, _ in self.puts} if self.put_code == 200 else set()
+            open_prs = [p for p in self.listing if p["state"] == "open" and p["number"] not in merged
+                        and p["head"]["ref"] == name and p["head"]["repo"]["full_name"].split("/")[0] == owner]
+            return 200, json.dumps(open_prs[:1]).encode("utf-8")
+        if base == "/repos/%s/pulls" % REPO and "state=closed" in path:
+            return 200, json.dumps(self.closed).encode("utf-8")
+        m = re.match(r"\A/repos/%s/branches/(.+)\Z" % re.escape(REPO), base)
+        if m:
+            name = urllib.parse.unquote(m.group(1))
+            if name not in self.refs:
+                return 404, b""
+            return 200, json.dumps({"name": name, "commit": {"sha": self.refs[name]},
+                                    "protected": name in self.protected}).encode("utf-8")
         if base == "/repos/%s/pulls?state=open" % REPO:
             data = self.listing
         elif base in self.routes:
@@ -571,6 +588,15 @@ class EndToEnd(unittest.TestCase):
         stacked_read = ("GET", "/repos/%s/pulls?base=feature%%2Fa&state=open&per_page=1" % REPO)
         after = self.gh.calls[self.gh.calls.index(stacked_read):]
         self.assertNotIn(("POST", "/graphql"), after)  # no updateRefs call
+
+    def test_delete_head_branch_keeps_a_branch_another_open_pr_uses_as_head(self):
+        self.gh.add_pr(1, ["src/cart.py"], ref="claude/x")
+        other = self.gh.add_pr(2, ["src/b.py"], ref="claude/x", draft=True)
+        other["base"]["ref"] = "release"
+        self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true"), 0)
+        self.assertEqual(self.result(1), "merged")
+        self.assertIn("pr=1 head branch kept:in_use", self.out)
+        self.assertEqual(self.gh.ref_deletes, [])
 
     def test_delete_head_branch_keeps_the_branch_when_the_stacked_read_fails(self):
         self.gh.add_pr(1, ["src/cart.py"], ref="claude/x")
@@ -854,6 +880,109 @@ class WorkflowFile(unittest.TestCase):
         for name in ("l0_paths", "l1_paths", "l2_paths"):
             self.assertIn("      %s: " % name, text)
             self.assertIn("`%s`" % name, (ROOT / "README.md").read_text(encoding="utf-8"))
+
+
+def merged_pr(n, ref, head=HEAD, head_repo=REPO, merged=True):
+    pr = pr_payload(n, head=head, ref=ref, head_repo=head_repo)
+    pr["state"] = "closed"
+    pr["merged_at"] = "2026-12-22T00:00:00Z" if merged else None
+    return pr
+
+
+class BranchCleanup(unittest.TestCase):
+    def setUp(self):
+        self.gh = FakeGitHub()
+
+    def run_it(self, **kw):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = run_gate.main(["branch-cleanup"], env=env(**kw), http=self.gh)
+        self.out = out.getvalue()
+        return rc
+
+    def left_behind(self, n, ref, head=HEAD, **kw):
+        self.gh.closed.append(merged_pr(n, ref, head=head, **kw))
+        self.gh.refs[ref] = head
+
+    def test_deletes_a_branch_a_merged_pr_left_behind(self):
+        self.left_behind(1, "claude/x")
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.gh.ref_deletes, ["claude/x"])
+        self.assertIn("pr=1 branch=claude/x deleted", self.out)
+        self.assertIn("checked=1 deleted=1 absent=0 moved=0 kept=0 failed=0 deferred=0 dry_run=false", self.out)
+
+    def test_keeps_the_base_of_a_stacked_pr_until_that_pr_closes(self):
+        self.left_behind(1, "feature/a")
+        stacked = self.gh.add_pr(2, ["src/b.py"], ref="feature-b", head="2" * 40)
+        stacked["base"]["ref"] = "feature/a"
+        self.assertEqual(self.run_it(), 0)
+        self.assertIn("pr=1 branch=feature/a kept:in_use", self.out)
+        self.assertEqual(self.gh.ref_deletes, [])
+        stacked["state"] = "closed"
+        self.assertEqual(self.run_it(), 0)
+        self.assertIn("pr=1 branch=feature/a deleted", self.out)
+        self.assertEqual(self.gh.ref_deletes, ["feature/a"])
+
+    def test_keeps_a_branch_that_an_open_pr_uses_as_its_head(self):
+        self.left_behind(1, "claude/x")
+        again = self.gh.add_pr(2, ["src/b.py"], ref="claude/x")
+        again["base"]["ref"] = "release"
+        self.assertEqual(self.run_it(), 0)
+        self.assertIn("pr=1 branch=claude/x kept:in_use", self.out)
+        self.assertEqual(self.gh.ref_deletes, [])
+
+    def test_never_deletes_moved_protected_default_fork_or_unmerged(self):
+        self.left_behind(1, "moved")
+        self.gh.refs["moved"] = "9" * 40  # pushed after the merge
+        self.left_behind(2, "guarded", head="2" * 40)
+        self.gh.protected.add("guarded")
+        self.left_behind(3, "main", head="3" * 40)
+        self.left_behind(4, "fork-branch", head="4" * 40, head_repo="someone/widgets")
+        self.left_behind(5, "closed-unmerged", head="5" * 40, merged=False)
+        self.gh.closed.append(merged_pr(6, "already-gone", head="6" * 40))
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.gh.ref_deletes, [])
+        self.assertIn("pr=2 branch=guarded kept:protected", self.out)
+        self.assertIn("pr=3 branch=main kept:base_branch", self.out)
+        self.assertNotIn("moved", [l.split("branch=")[-1] for l in self.out.splitlines()])
+        self.assertNotIn("fork-branch", self.out)
+        self.assertNotIn("closed-unmerged", self.out)
+        self.assertIn("checked=4 deleted=0 absent=1 moved=1 kept=2 failed=0 deferred=0", self.out)
+
+    def test_only_the_newest_merged_pr_of_a_branch_decides(self):
+        self.left_behind(2, "reused", head="2" * 40)
+        self.gh.closed.append(merged_pr(1, "reused", head="1" * 40))  # older head of the same branch
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.gh.ref_deletes, ["reused"])
+        self.assertIn("checked=1 deleted=1", self.out)
+
+    def test_dry_run_deletes_nothing(self):
+        self.left_behind(1, "claude/x")
+        self.assertEqual(self.run_it(REVIEW_LOOP_DRY_RUN="true"), 0)
+        self.assertIn("pr=1 branch=claude/x would_delete", self.out)
+        self.assertEqual(self.gh.ref_deletes, [])
+        self.assertNotIn(("POST", "/graphql"), self.gh.calls)
+        self.assertIn("dry_run=true", self.out)
+
+    def test_deletes_at_most_the_cap_per_run(self):
+        cap = run_gate.CLEANUP_MAX_DELETES
+        for n in range(1, cap + 6):
+            self.left_behind(n, "b%d" % n, head="%040x" % n)
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(len(self.gh.ref_deletes), cap)
+        self.assertIn("deleted=%d" % cap, self.out)
+        self.assertIn("deferred=5", self.out)
+
+    def test_a_failed_read_keeps_the_branch_and_a_failed_list_fails_the_job(self):
+        self.left_behind(1, "claude/x")
+        self.gh.fail[("GET", "/repos/%s/branches/claude%%2Fx" % REPO)] = 502
+        self.assertEqual(self.run_it(), 0)
+        self.assertIn("pr=1 branch=claude/x failed:502", self.out)
+        self.assertIn("failed=1", self.out)
+        self.assertEqual(self.gh.ref_deletes, [])
+        self.gh.fail[("GET", "/repos/%s/pulls" % REPO)] = 502
+        self.assertEqual(self.run_it(), 1)
+        self.assertEqual(self.gh.ref_deletes, [])
 
 
 if __name__ == "__main__":

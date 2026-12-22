@@ -30,3 +30,12 @@ jobs:
       REVIEW_LOOP_WEBHOOK: ${{ secrets.REVIEW_LOOP_WEBHOOK }}
       REVIEW_LOOP_WEBHOOK_KEY: ${{ secrets.REVIEW_LOOP_WEBHOOK_KEY }}
       REVIEW_LOOP_SIGNING_KEY: ${{ secrets.REVIEW_LOOP_SIGNING_KEY }}
+  # Optional: delete head branches that merged PRs left behind (README "合并后残留分支的清理").
+  # Remove this job if the repository keeps merged branches on purpose.
+  review-loop-branch-cleanup:
+    uses: <TEMPLATE_REPOSITORY>/.github/workflows/review-loop-branch-cleanup.yml@<TEMPLATE_SHA_40_HEX>
+    permissions: {contents: write, pull-requests: read}
+    with:
+      gate_repository: <TEMPLATE_REPOSITORY>
+      gate_ref: <TEMPLATE_SHA_40_HEX>
+      dry_run: ${{ inputs.dry_run == true }}
