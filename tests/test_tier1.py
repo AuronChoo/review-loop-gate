@@ -153,10 +153,13 @@ class Tests(unittest.TestCase):
             "@pytest.mark.skipif(True, reason='x')", "it.only(`x`, fn)",
             "test.only.each([1, 2])('x %i', fn)", "describe.skip.each([1])('x', fn)",
             "pytest.param(1, marks=pytest.mark.xfail(reason='x'))", "pytest.param(2, marks=[pytest.mark.skip])",
+            "test('disabled', { skip: true }, () => {})", "test('later', { todo: 'not yet' }, fn)",
+            "it('x', { only: true }, fn)", "test('x', {skip:1}, fn)",
         ]
         for line in hits:
             self.assertEqual(len(tier1.skip_markers("+" + line)), 1, line)
-        for line in ("assert skipped == 0", "model.fit(x)", "const only = 1", "def test_skip_list_is_empty():"):
+        for line in ("assert skipped == 0", "model.fit(x)", "const only = 1", "def test_skip_list_is_empty():",
+                     "test('x', { skip: false }, fn)"):
             self.assertEqual(tier1.skip_markers("+" + line), [], line)
         # removed lines and file headers do not count
         self.assertEqual(tier1.skip_markers("-it.skip('x')\n+++ b/it.skip\n context"), [])
@@ -241,9 +244,18 @@ class DependabotRules(unittest.TestCase):
 
     def test_minor_or_major_or_mixed_group_is_held(self):
         for kinds in (["minor"], ["major"], ["patch", "minor"]):
-            msgs = ["Bump group\n" + "".join("  update-type: version-update:semver-%s\n" % k for k in kinds)]
+            msgs = ["Bump group\n" + "".join("- dependency-name: d%d\n  update-type: version-update:semver-%s\n" % (i, k)
+                                              for i, k in enumerate(kinds))]
             v = bot_verdict(bot_facts(commit_messages=msgs))
             self.assertIn("tier1_dependabot_not_patch", v["reasons"], kinds)
+
+    def test_group_with_an_entry_missing_its_update_type_is_held(self):
+        msg = ("Bump the deps group\n\n---\nupdated-dependencies:\n"
+               "- dependency-name: a\n  update-type: version-update:semver-patch\n"
+               "- dependency-name: b\n  dependency-type: direct:production\n...\n")
+        self.assertIn("tier1_dependabot_update_type_unknown", bot_verdict(bot_facts(commit_messages=[msg]))["reasons"])
+        two = msg.replace("dependency-type: direct:production", "update-type: version-update:semver-patch")
+        self.assertEqual(bot_verdict(bot_facts(commit_messages=[two]))["decision"], "merge")
 
     def test_missing_update_type_is_held(self):
         for msgs in (["Bump lodash from 4.17.20 to 4.17.21"], [None], None, []):
@@ -349,7 +361,7 @@ class EndToEndDependabot(unittest.TestCase):
         pr["head"]["ref"] = "dependabot/npm_and_yarn/lodash-4.17.21"
         pr["created_at"] = "2020-01-01T00:00:00Z"
         commits = self.gh.routes["/repos/%s/pulls/7/commits" % tdm.REPO]
-        commits[0]["commit"]["message"] = "Bump lodash\n\n  update-type: version-update:semver-patch\n"
+        commits[0]["commit"]["message"] = "Bump lodash\n\n- dependency-name: lodash\n  update-type: version-update:semver-patch\n"
         self.gh.routes["/repos/%s/pulls/7/files" % tdm.REPO] = [{"filename": "package.json"}, {"filename": "package-lock.json"}]
 
     def run_merge(self, **kw):

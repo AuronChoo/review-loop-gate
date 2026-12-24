@@ -65,6 +65,7 @@ SKIP_MARKER_RE = re.compile(
     r"|@(?:Disabled|Ignore)\b"
     r"|#\[ignore\]"
     r"|\b(?:skip|pending)\s*(?:\(|\bdo\b)"
+    r"|\b(?:skip|todo|only)\s*:\s*(?!false\b|null\b|undefined\b|0\b)[^\s,}]"  # node:test { skip: true }
     r")"
 )
 
@@ -87,6 +88,7 @@ ECOSYSTEM_FILES = {
         "pdm.lock",
     ),
 }
+ENTRY_RE = re.compile(r"^\s*-\s*dependency-name:", re.M)
 UPDATE_TYPE_RE = re.compile(r"^\s*update-type:\s*version-update:semver-([a-z]+)\s*$", re.M)
 
 DEFAULT_COOLDOWN_HOURS = 72
@@ -296,13 +298,22 @@ def ecosystem_of(head_ref):
 
 
 def update_types(messages):
-    """Every semver update type named in Dependabot's commit messages, or None when none is."""
-    if not isinstance(messages, list) or not all(isinstance(m, str) for m in messages):
+    """The semver update type of every dependency entry in Dependabot's commit messages, or None
+    when any message has no entry or any entry has no recognized update type (unknown never
+    inherits the eligibility of the entries next to it)."""
+    if not isinstance(messages, list) or not messages or not all(isinstance(m, str) for m in messages):
         return None
     found = []
     for m in messages:
-        found.extend(UPDATE_TYPE_RE.findall(m))
-    return found or None
+        entries = ENTRY_RE.split(m)[1:]
+        if not entries:
+            return None
+        for entry in entries:
+            kinds = UPDATE_TYPE_RE.findall(entry)
+            if len(kinds) != 1:
+                return None
+            found.append(kinds[0])
+    return found
 
 
 def dependabot_reasons(facts, policy, now):
