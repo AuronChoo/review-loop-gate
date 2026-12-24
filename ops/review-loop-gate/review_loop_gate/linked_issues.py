@@ -23,7 +23,7 @@ from .github_facts import ApiError
 from .marker import FULL_SHA_RE
 
 SWEEP_WINDOW = 50      # merged PRs read by the sweep, most recently updated first
-ISSUES_PER_PR = 20     # linked issues read per PR
+ISSUES_PER_PR = 100    # linked issues read per PR: one full GraphQL page, so the close cap below never hides a link
 MAX_CLOSES = 20        # issues closed per run; the rest wait for the next run
 
 COMMENT_MARKER = "<!-- review-loop-issue-closed -->"
@@ -99,6 +99,16 @@ def targets(node, repo, default_branch, just_merged=False):
     return out
 
 
+def unread(node):
+    """How many linked issues of the PR lie beyond the ISSUES_PER_PR that were read (0 normally)."""
+    refs = node.get("closingIssuesReferences") if isinstance(node, dict) else None
+    total = refs.get("totalCount") if isinstance(refs, dict) else None
+    items = refs.get("nodes") if isinstance(refs, dict) else None
+    if _number(total) is None or not isinstance(items, list):
+        return 0
+    return max(0, total - len(items))
+
+
 def _reopened_after(item, merged_at, just_merged=False):
     """True when the issue was reopened after the merge: a person's decision.
 
@@ -152,7 +162,8 @@ def close_linked_issues(gh, repo, merged_now=None, dry_run=False, sweep=True):
     Returns {"rows": [(pr, issue or "-", result)], "counts": {...}}. Results:
     closed, would_close (dry run), closed:comment_failed:<status>, failed:<status> (the issue stays
     open), read_failed:<status> (the links of that PR, or the sweep list, could not be read) and
-    kept_open:reopened_after_merge. Issues that are already closed or belong to another repository
+    kept_open:reopened_after_merge, and unread:<n> for a PR that links n issues beyond the
+    ISSUES_PER_PR that are read (a warning; those are never closed here). Issues that are already closed or belong to another repository
     are only counted. A dry run reads and writes nothing else.
     """
     counts = {"prs": 0, "closed": 0, "already_closed": 0, "cross_repo": 0, "kept_open": 0, "failed": 0, "deferred": 0}
@@ -165,6 +176,10 @@ def close_linked_issues(gh, repo, merged_now=None, dry_run=False, sweep=True):
         if not found:
             return
         counts["prs"] += 1
+        beyond = unread(node)
+        if beyond:  # never silent: these links are not looked at by any run
+            counts["failed"] += 1
+            rows.append((pr, "-", "unread:%d" % beyond))
         for issue, verdict in found:
             if verdict == CROSS_REPO:
                 counts["cross_repo"] += 1

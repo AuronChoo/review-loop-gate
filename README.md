@@ -320,11 +320,11 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - 只关 **open** 的 issue。已关闭的不动、不留言，所以重跑不会重复留言（幂等）。
 - **合并之后被人重新打开的 issue 不再关**（`kept_open:reopened_after_merge`）：比较 issue 最后一次 reopen 的时间与 PR 的合并时间。否则 sweep 会把人故意重开的 issue 每小时关一次。
 - 先关闭（`PATCH /repos/{repo}/issues/{n}`，`state_reason: completed`），再留言。留言第一行是 `<!-- review-loop-issue-closed -->`，写明 PR 号与合并 commit 的完整 SHA。关闭成功而留言失败时 issue 保持关闭、不补留言（`closed:comment_failed:<状态码>`）。
-- 每个 PR 最多读 20 个关联 issue；每次运行最多关 20 个，其余记 `deferred`，下次运行再关。
+- 每个 PR 读前 100 个关联 issue（GraphQL 一页）；每次运行最多关 20 个，其余记 `deferred`，下次运行再关。关联超过 100 个的 PR，超出的部分不会被读到，记 `pr=N issue=- unread:<数量>` 并计入警告，需要人工处理。
 - **失败不影响合并**：这一步在所有合并做完之后才运行，任何失败都不改变 PR 的 `result=merged`，不重试合并，也不改变 exit code。失败时每个 issue 打印一行，另有一条 `::warning::` 注解，job summary 里有一个 `[!WARNING]` 块；计入汇总行的 `issue_close_warnings`。没关成的 issue 在下一次运行由 sweep 再试。
 - 权限不足（`403`）：记 `failed:403`，本次运行不再尝试其他 issue（记 `deferred`），警告里提示需要 `issues: write`。
 - `dry_run: true` 只列出 `would_close`，不关闭也不留言。`merge: false`（只贴标）时仍然关闭别人合并的 PR 所关联的 issue；不要这一步就设 `close_linked_issues: false`。
-- 输出：每个处理过的 issue 一行 `review-loop-issue-close: pr=N issue=M closed|would_close|closed:comment_failed:<状态码>|failed:<状态码>|kept_open:reopened_after_merge`，读取失败是 `pr=N issue=- read_failed:<状态码>`；最后一行是计数 `prs= closed= already_closed= cross_repo= kept_open= failed= deferred= dry_run=`。已关闭与跨 repo 的 issue 只计数。
+- 输出：每个处理过的 issue 一行 `review-loop-issue-close: pr=N issue=M closed|would_close|closed:comment_failed:<状态码>|failed:<状态码>|kept_open:reopened_after_merge|unread:<数量>`，读取失败是 `pr=N issue=- read_failed:<状态码>`；最后一行是计数 `prs= closed= already_closed= cross_repo= kept_open= failed= deferred= dry_run=`。已关闭与跨 repo 的 issue 只计数。
 
 **权限与升级**：只用到 `review-loop-auto-merge.yml` 的 job 本来就有的 `issues: write`（关闭、留言）与 `issues: read`／`pull-requests: read`（GraphQL 读取）。按 `examples/auto-merge-caller.yml` 接入的调用方升级 pin 时**不用改任何权限或触发**。gate（`review-loop-gate.yml`）、sweep、dependabot-merge 的权限不变，仍是 `issues: read`。自己把 auto-merge 调用方的 `issues` 裁成 `read` 的调用方要补回 `issues: write`，否则只会看到 `failed:403` 警告（合并不受影响）。
 

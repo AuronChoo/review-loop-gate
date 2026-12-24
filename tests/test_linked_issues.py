@@ -322,7 +322,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(len(self.gh.issue_comments()), 1)
 
     def test_at_most_the_cap_per_run_and_the_rest_next_run(self):
-        self.gh.link(5, [issue_node(100 + i) for i in range(li.ISSUES_PER_PR)])
+        self.gh.link(5, [issue_node(100 + i) for i in range(li.MAX_CLOSES)])
         self.gh.link(6, [issue_node(200 + i) for i in range(5)])
         self.assertEqual(self.run_it(), 0)
         self.assertEqual(len(self.gh.patches), li.MAX_CLOSES)
@@ -330,6 +330,26 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(self.run_it(), 0)
         self.assertEqual(len(self.gh.patches), li.MAX_CLOSES + 5)
         self.assertEqual(set(self.gh.issues.values()), {"CLOSED"})
+
+    def test_one_pr_with_more_links_than_the_close_cap_makes_progress_every_run(self):
+        """Closed links are read again each run, so the read must reach past them to the open ones."""
+        total = 2 * li.MAX_CLOSES + 3
+        self.assertGreaterEqual(li.ISSUES_PER_PR, total)
+        self.gh.link(5, [issue_node(100 + i) for i in range(total)])
+        for want in (li.MAX_CLOSES, 2 * li.MAX_CLOSES, total, total):
+            self.assertEqual(self.run_it(), 0)
+            self.assertEqual(len(self.gh.patches), want)
+            self.assertEqual(self.counts()["deferred"], str(total - want))
+        self.assertEqual(set(self.gh.issues.values()), {"CLOSED"})
+
+    def test_links_beyond_the_read_page_are_a_warning_not_silence(self):
+        self.gh.link(5, [issue_node(8)])
+        self.gh.links[5]["closingIssuesReferences"]["totalCount"] = li.ISSUES_PER_PR + 4
+        self.assertEqual(self.run_it(), 0)
+        self.assertIn("pr=5 issue=- unread:%d" % (li.ISSUES_PER_PR + 3), self.out)
+        self.assertIn("issue_close_warnings=1", self.out)
+        self.assertIn("> [!WARNING]", self.summary_text())
+        self.assertEqual([n for n, _ in self.gh.patches], [8])
 
     # ---- switches
 
