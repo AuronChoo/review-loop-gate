@@ -34,5 +34,8 @@ jobs:
       l1_paths: "<L1_PATHS>"
       l2_paths: "<L2_PATHS>"
       approval_label: <APPROVAL_LABEL>  # e.g. needs-approval
+      # After the merges the job closes the open issues that merged PRs link as "closes" (README
+      # "合并后关闭关联 issue"). It needs issues: write, which is already granted above. To turn it off:
+      # close_linked_issues: false
       pr_number: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '') }}
       dry_run: ${{ inputs.dry_run == true }}

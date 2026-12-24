@@ -423,6 +423,9 @@ class FakeGitHub(object):
             del self.refs[name]
             self.ref_deletes.append(name)
             return 200, json.dumps({"data": {"updateRefs": {"clientMutationId": None}}}).encode()
+        if method == "POST" and path == "/graphql" and "closingIssuesReferences" in data["query"]:
+            return 200, json.dumps({"data": {"repository": {
+                "defaultBranchRef": {"name": "main"}, "pullRequest": None, "pullRequests": {"nodes": []}}}}).encode("utf-8")
         if method == "POST" and path == "/graphql":
             page = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}
             return 200, json.dumps(page).encode("utf-8")
@@ -581,7 +584,7 @@ class EndToEnd(unittest.TestCase):
         self.gh.add_pr(1, ["src/cart.py"], ref="feature/a")
         stacked = self.gh.add_pr(2, ["src/b.py"], ref="feature-b", head="2" * 40, draft=True)
         stacked["base"]["ref"] = "feature/a"
-        self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true"), 0)
+        self.assertEqual(self.run_it(REVIEW_LOOP_DELETE_HEAD_BRANCH="true", REVIEW_LOOP_CLOSE_LINKED_ISSUES="false"), 0)
         self.assertEqual(self.result(1), "merged")
         self.assertIn("pr=1 head branch kept:in_use", self.out)
         self.assertEqual(self.gh.ref_deletes, [])
@@ -870,7 +873,7 @@ class WorkflowFile(unittest.TestCase):
         run = text[text.index("        run: |\n          set -euo pipefail\n          args=(auto-merge)"):]
         self.assertNotIn("${{", run)
         for name in ("default_tier", "l3_paths", "l0_paths", "l1_paths", "l2_paths", "infra_paths", "auto_merge_label", "approval_label", "infra_label",
-                     "hold_labels", "create_labels", "merge", "merge_l3", "delete_head_branch", "block_on", "merge_method", "own_workflows", "dry_run", "pr_number"):
+                     "hold_labels", "create_labels", "merge", "merge_l3", "delete_head_branch", "close_linked_issues", "block_on", "merge_method", "own_workflows", "dry_run", "pr_number"):
             self.assertIn(": ${{ inputs.%s }}" % name, text, name)
 
     def test_caller_example_permissions_match(self):

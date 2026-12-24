@@ -10,7 +10,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from review_loop_gate import auto_merge, dependabot_merge, model
+from review_loop_gate import auto_merge, dependabot_merge, linked_issues, model
 from review_loop_gate.decide import decide, decide_pr_event, triage_event
 from review_loop_gate.deliver import DeliveryError, deliver
 from review_loop_gate.github_facts import ApiError, gather_facts, paged, pr_facts
@@ -733,11 +733,48 @@ def _open_items_comment(gh, repo, pr, body):
         return "failed:none"
 
 
+ISSUE_CLOSE_PREFIX = "review-loop-issue-close"
+
+
+def _close_linked_issues(gh, repo, merged_now, dry_run, summary_path):
+    """After the merges: close the open issues that merged PRs link as "closes". Returns the warning count.
+
+    Never raises and never changes the exit code: a merge that succeeded stays a success and is not
+    tried again. Every failure is one log line, a ::warning:: annotation and a warning block in the
+    step summary. A dry run only lists would_close."""
+    try:
+        out = linked_issues.close_linked_issues(gh, repo, merged_now, dry_run=dry_run)
+    except Exception as exc:  # no message, it may echo request data
+        out = {"rows": [("-", "-", "failed:%s" % type(exc).__name__)], "counts": {"failed": 1}}
+    rows, counts = out["rows"], out["counts"]
+    for pr, issue, result in rows:
+        print("%s: pr=%s issue=%s %s" % (ISSUE_CLOSE_PREFIX, pr, issue, result))
+    print("%s: %s dry_run=%s" % (
+        ISSUE_CLOSE_PREFIX, " ".join("%s=%d" % kv for kv in counts.items()), "true" if dry_run else "false"))
+    lines = []
+    if rows:
+        lines += ["", "#### Linked issues", "", "| merged PR | issue | result |", "|---|---|---|"]
+        lines += ["| #%s | #%s | `%s` |" % row for row in rows]
+    failed = counts.get("failed", 0)
+    if failed:
+        text = (
+            "%d linked-issue step(s) failed after the merge; see the rows above. The merge itself succeeded and is"
+            " not retried; the next run tries the issue again. A 403 means the job lacks issues: write." % failed
+        )
+        print("::warning title=%s::%s" % (ISSUE_CLOSE_PREFIX, text))
+        lines += ["", "> [!WARNING]", "> " + text]
+    if lines:
+        _append(summary_path, "\n".join(lines) + "\n")
+    return failed
+
+
 def cmd_auto_merge(args, env, http):
     """Label every open PR by its path rules and merge the ordinary (not L3) ones that are ready.
 
     Each merge pins the evaluated head SHA. A merged PR gets a summary comment. Label problems and
     merge refusals are outcomes (exit 0); a failed read is exit 1, after the other PRs were handled.
+    Last, unless close_linked_issues is off, it closes the open issues that merged PRs link as
+    "closes" (linked_issues.py): the PRs merged here and the recently merged ones, whoever merged them.
     """
     repo = env.get("GITHUB_REPOSITORY")
     cfg = auto_merge.Config(
@@ -759,6 +796,7 @@ def cmd_auto_merge(args, env, http):
     do_merge = env.get("REVIEW_LOOP_MERGE", "true") != "false"
     delete_head = env.get("REVIEW_LOOP_DELETE_HEAD_BRANCH") == "true"
     create = env.get("REVIEW_LOOP_CREATE_LABELS", "true") != "false"
+    close_issues = env.get("REVIEW_LOOP_CLOSE_LINKED_ISSUES", "true") != "false"
     own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
     gh = GitHub(env, http)
     if args.pr is not None:
@@ -766,6 +804,7 @@ def cmd_auto_merge(args, env, http):
     else:
         numbers, dropped = open_prs(gh.get, repo, rotation=int(time.time()) // 3600)
     rows, errors, merged, warnings, notice_warnings, cache = [], 0, 0, 0, 0, {}
+    merged_now = {}
     for pr in numbers:
         try:
             facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post)
@@ -810,6 +849,7 @@ def cmd_auto_merge(args, env, http):
             result, sha = _merge_commit(gh, repo, pr, head, method)
             if result == "merged":
                 merged += 1
+                merged_now[pr] = sha
                 summary = auto_merge.merge_summary(facts, verdict, sha)
                 try:
                     gh.post("/repos/%s/issues/%d/comments" % (repo, pr), {"body": summary})
@@ -828,11 +868,14 @@ def cmd_auto_merge(args, env, http):
     _append(env.get("GITHUB_STEP_SUMMARY"), "\n".join(lines) + "\n")
     for row in rows:
         print("%s: pr=%s head=%s tier=%s labels=%s result=%s" % ((AUTO_MERGE_PREFIX,) + row))
+    issue_warnings = 0
+    if close_issues:
+        issue_warnings = _close_linked_issues(gh, repo, merged_now, dry_run, env.get("GITHUB_STEP_SUMMARY"))
     print(
         "%s: evaluated=%d merged=%d dropped_prs=%d read_errors=%d label_warnings=%d dry_run=%s merge=%s"
-        " notice_warnings=%d"
+        " notice_warnings=%d issue_close_warnings=%d"
         % (AUTO_MERGE_PREFIX, len(rows), merged, dropped, errors, warnings,
-           "true" if dry_run else "false", "true" if do_merge else "false", notice_warnings)
+           "true" if dry_run else "false", "true" if do_merge else "false", notice_warnings, issue_warnings)
     )
     return 1 if errors else 0
 
