@@ -63,7 +63,8 @@ def targets(node, repo, default_branch, just_merged=False):
     """[(issue number, CLOSE | CLOSED | CROSS_REPO | REOPENED)] for one PullRequest node.
 
     Empty for a PR that is not merged or was not merged into the default branch. just_merged is for
-    a PR that this run merged a moment ago: its merged flag may lag and nobody reopened anything yet.
+    a PR that this run merged: its merged flag and merge time may lag. A reopen after the merge time
+    still keeps the issue open (the run may handle many other PRs between the merge and this step).
     """
     if not isinstance(node, dict) or _number(node.get("number")) is None:
         return []
@@ -77,24 +78,32 @@ def targets(node, repo, default_branch, just_merged=False):
     out, seen = [], set()
     for item in items if isinstance(items, list) else []:
         number = _number(item.get("number")) if isinstance(item, dict) else None
-        if number is None or number in seen:
+        if number is None:
             continue
-        seen.add(number)
         owner = item.get("repository")
         full = owner.get("nameWithOwner") if isinstance(owner, dict) else None
-        if not isinstance(full, str) or full.lower() != repo.lower():
+        local = isinstance(full, str) and full.lower() == repo.lower()
+        # The same number in another repository is another issue: it must not hide the local one.
+        key = (None if local else full, number)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not local:
             out.append((number, CROSS_REPO))
         elif item.get("state") != "OPEN":
             out.append((number, CLOSED))
-        elif not just_merged and _reopened_after(item, merged_at):
+        elif _reopened_after(item, merged_at, just_merged):
             out.append((number, REOPENED))
         else:
             out.append((number, CLOSE))
     return out
 
 
-def _reopened_after(item, merged_at):
-    """True when the issue was reopened after the merge (or the merge time is unknown): a person's decision."""
+def _reopened_after(item, merged_at, just_merged=False):
+    """True when the issue was reopened after the merge: a person's decision.
+
+    With no merge time, a reopened issue is kept open too, except for a PR this run merged: there
+    the time may only lag, and an old reopen from before the merge must not keep the issue open."""
     timeline = item.get("timelineItems")
     events = timeline.get("nodes") if isinstance(timeline, dict) else None
     stamps = [e.get("createdAt") for e in events if isinstance(e, dict)] if isinstance(events, list) else []
@@ -102,7 +111,7 @@ def _reopened_after(item, merged_at):
     if not stamps:
         return False
     if not isinstance(merged_at, str) or not merged_at:
-        return True
+        return not just_merged
     return max(stamps) > merged_at  # both are UTC ISO 8601 with a Z suffix
 
 

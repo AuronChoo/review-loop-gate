@@ -69,6 +69,20 @@ class Targets(unittest.TestCase):
         # merge time unknown: a reopened issue is a person's decision, keep it open
         self.assertEqual(self.verdicts(pr_node(5, [issue_node(7, reopened=earlier)], merged_at=None)), [(7, li.REOPENED)])
 
+    def test_reopen_after_a_merge_made_in_this_run_is_honored(self):
+        """Other PRs are handled between the merge and the close step: a person may reopen meanwhile."""
+        later, earlier = "2026-03-02T00:00:00Z", "2026-02-01T00:00:00Z"
+        self.assertEqual(self.verdicts(pr_node(5, [issue_node(7, reopened=later)]), just_merged=True), [(7, li.REOPENED)])
+        self.assertEqual(self.verdicts(pr_node(5, [issue_node(7, reopened=earlier)]), just_merged=True), [(7, li.CLOSE)])
+        # merge time not shown yet: an old reopen must not keep the issue open
+        self.assertEqual(self.verdicts(pr_node(5, [issue_node(7, reopened=earlier)], merged_at=None), just_merged=True), [(7, li.CLOSE)])
+
+    def test_same_number_in_another_repository_does_not_hide_the_local_issue(self):
+        for order in ([issue_node(8, repo="acme/other"), issue_node(8)], [issue_node(8), issue_node(8, repo="acme/other")]):
+            self.assertEqual(sorted(self.verdicts(pr_node(5, order))), [(8, li.CLOSE), (8, li.CROSS_REPO)])
+        twice = [issue_node(8, repo="acme/other"), issue_node(8, repo="acme/other"), issue_node(8), issue_node(8)]
+        self.assertEqual(self.verdicts(pr_node(5, twice)), [(8, li.CROSS_REPO), (8, li.CLOSE)])
+
     def test_duplicates_and_garbage_do_not_raise(self):
         self.assertEqual(self.verdicts(pr_node(5, [issue_node(7), issue_node(7), None, {"number": True}, {"number": -1}])), [(7, li.CLOSE)])
         for junk in (None, [], "x", {}, {"number": 5}, {"number": 5, "merged": True, "baseRefName": "main"},
@@ -269,6 +283,12 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual([n for n, _ in self.gh.patches], [9])
         self.assertEqual(self.counts()["cross_repo"], "1")
         self.assertEqual({p for _m, p in self.gh.writes()}, {"/repos/%s/issues/9" % REPO, "/repos/%s/issues/9/comments" % REPO})
+
+    def test_cross_repository_issue_with_the_same_number_end_to_end(self):
+        self.gh.link(5, [issue_node(8, repo="acme/other"), issue_node(8)])
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual([n for n, _ in self.gh.patches], [8])
+        self.assertEqual(self.counts()["cross_repo"], "1")
 
     def test_non_closing_mention_closes_nothing(self):
         """"Refs #9" is not a closing keyword: GitHub lists no closing reference and the body is never parsed."""
