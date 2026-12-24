@@ -10,11 +10,12 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from review_loop_gate import auto_merge, dependabot_merge, model, quiet, tier1
+from review_loop_gate import auto_merge, dependabot_merge, linked_issues, model, quiet, tier1
 from review_loop_gate.decide import decide, decide_pr_event, triage_event
 from review_loop_gate.deliver import DeliveryError, deliver
 from review_loop_gate import github_facts
 from review_loop_gate.github_facts import ApiError, gather_facts, paged, pr_facts
+from review_loop_gate.marker import FULL_SHA_RE
 from review_loop_gate.payload import build_payload
 from review_loop_gate.signature import unwrap, verify
 from review_loop_gate import sweep, sweep_facts
@@ -573,6 +574,203 @@ def _merge_commit(gh, repo, pr, head, method):
     return "merge_failed:200", None
 
 
+HEAD_REF_MAX = 255
+ZERO_OID = "0" * 40
+UPDATE_REFS = (
+    "mutation($repo: ID!, $updates: [RefUpdate!]!) "
+    "{ updateRefs(input: {repositoryId: $repo, refUpdates: $updates}) { clientMutationId } }"
+)
+
+
+def _ref_state(gh, repo, quoted, merged_head):
+    """gone, kept:moved, still_at_head or failed:<status>: the branch as it is now."""
+    try:
+        current = gh.get("/repos/%s/git/ref/heads/%s" % (repo, quoted))
+    except ApiError as exc:
+        return "gone" if exc.status == 404 else "failed:%s" % (exc.status if isinstance(exc.status, int) else "none")
+    except Exception:  # no message, it may echo request data
+        return "failed:none"
+    obj = current.get("object") if isinstance(current, dict) else None
+    sha = obj.get("sha") if isinstance(obj, dict) else None
+    if isinstance(sha, str) and sha.lower() == merged_head:
+        return "still_at_head"
+    return "kept:moved"
+
+
+def _ref_name_ok(ref):
+    return (isinstance(ref, str) and bool(ref) and len(ref) <= HEAD_REF_MAX and ".." not in ref
+            and not ref.startswith("/") and not ref.endswith("/") and not any(c in ref for c in "\x00\n\r ~^:?*[\\"))
+
+
+def _failed(exc):
+    if isinstance(exc, ApiError):
+        return "failed:%s" % (exc.status if isinstance(exc.status, int) else "none")
+    return "failed:none"  # no message, it may echo request data
+
+
+def _open_prs_using(gh, repo, query):
+    """True when an open PR matches the query (base=... or head=...). Raises on a failed read."""
+    found = gh.get("/repos/%s/pulls?%s&state=open&per_page=1" % (repo, query))
+    if not isinstance(found, list):
+        raise ApiError("unexpected list payload")
+    return bool(found)
+
+
+def _keep_reason(gh, repo, facts, head):
+    """None when the merged head branch may be deleted, else kept:<why> or failed:<status>.
+
+    Never a fork branch, a bad ref name, the base or default branch, or a bad head. Never a branch
+    that another open PR still uses: as its base (a stacked PR) or as its head. A failed read keeps it."""
+    ref = facts.get("head_ref")
+    if facts.get("from_fork") is not False:
+        return "kept:fork"
+    if not _ref_name_ok(ref):
+        return "kept:bad_ref"
+    if ref in (facts.get("base_ref"), facts.get("default_branch")):
+        return "kept:base_branch"
+    if not FULL_SHA_RE.match(head) or head == ZERO_OID:
+        return "kept:bad_head"
+    owner = repo.split("/", 1)[0]
+    try:
+        if _open_prs_using(gh, repo, "base=%s" % urllib.parse.quote(ref, safe="")):
+            return "kept:in_use"
+        if _open_prs_using(gh, repo, "head=%s" % urllib.parse.quote("%s:%s" % (owner, ref), safe="")):
+            return "kept:in_use"
+    except Exception as exc:
+        return _failed(exc)
+    return None
+
+
+def _delete_head_branch(gh, repo, facts, merged_head, dry_run=False):
+    """After a merge, delete the PR's head branch (opt-in, delete_head_branch). Returns the outcome:
+    deleted, gone (already deleted), kept:<why> or failed:<status> (would_delete on a dry run).
+    GitHub's own "delete head branches" setting does not act on a merge made with github.token, so
+    the gate deletes the branch itself. _keep_reason lists the branches that are never deleted. The
+    delete is one atomic GraphQL updateRefs call with beforeOid = the merged head: if a push moved the
+    branch, even a moment before the call, GitHub refuses it and the branch is kept. A refused call is
+    classified by reading the branch again; it is reported as gone only when the branch is really absent."""
+    head = merged_head.lower() if isinstance(merged_head, str) else ""
+    reason = _keep_reason(gh, repo, facts, head)
+    if reason:
+        return reason
+    if dry_run:
+        return "would_delete"
+    ref = facts["head_ref"]
+    try:
+        repo_id = gh.get("/repos/%s" % repo).get("node_id")
+    except Exception as exc:
+        return _failed(exc)
+    if not isinstance(repo_id, str) or not repo_id:
+        return "failed:repo_id"
+    update = {"name": "refs/heads/" + ref, "beforeOid": head, "afterOid": ZERO_OID}
+    try:
+        reply = gh.post("/graphql", {"query": UPDATE_REFS, "variables": {"repo": repo_id, "updates": [update]}})
+    except Exception as exc:
+        return _failed(exc)
+    data = reply.get("data") if isinstance(reply, dict) else None
+    if isinstance(reply, dict) and not reply.get("errors") and isinstance(data, dict) and data.get("updateRefs") is not None:
+        return "deleted"
+    state = _ref_state(gh, repo, urllib.parse.quote(ref, safe="/"), head)
+    return "failed:refused" if state == "still_at_head" else state
+
+
+BRANCH_CLEANUP_PREFIX = "review-loop-branch-cleanup"
+CLEANUP_WINDOW = 100  # the most recently updated closed PRs, one page
+CLEANUP_MAX_DELETES = 20
+
+
+def _cleanup_candidate(pr, repo):
+    """(facts, merged head) for a merged PR, else None. Facts match what _keep_reason reads."""
+    if not isinstance(pr, dict) or not isinstance(pr.get("merged_at"), str) or not pr["merged_at"]:
+        return None
+    head, base = pr.get("head"), pr.get("base")
+    if not isinstance(head, dict) or not isinstance(base, dict):
+        return None
+    head_repo = head.get("repo") if isinstance(head.get("repo"), dict) else {}
+    base_repo = base.get("repo") if isinstance(base.get("repo"), dict) else {}
+    full = head_repo.get("full_name")
+    facts = {
+        "head_ref": head.get("ref"),
+        "from_fork": not (isinstance(full, str) and full.lower() == repo.lower()),
+        "base_ref": base.get("ref"),
+        "default_branch": base_repo.get("default_branch"),
+    }
+    sha = head.get("sha")
+    return facts, (sha.lower() if isinstance(sha, str) else "")
+
+
+def cmd_branch_cleanup(args, env, http):
+    """Delete head branches that merged PRs left behind (opt-in caller job, contents: write).
+
+    Reads the CLEANUP_WINDOW most recently updated closed PRs. For each merged one whose head branch
+    still exists in this repository, is not protected and still points at the merged head, it runs the
+    same checks and atomic delete as delete_head_branch. This also picks up a branch that the merge
+    kept (kept:in_use, failed:<status>) once nothing uses it. A branch moved after the merge is never
+    deleted. At most CLEANUP_MAX_DELETES deletes per run. A failed list read is exit 1; every other
+    failure is a warning (exit 0)."""
+    repo = env.get("GITHUB_REPOSITORY")
+    dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true"
+    gh = GitHub(env, http)
+    closed = gh.get("/repos/%s/pulls?state=closed&sort=updated&direction=desc&per_page=%d" % (repo, CLEANUP_WINDOW))
+    if not isinstance(closed, list):
+        raise ApiError("unexpected list payload")
+    counts = {"checked": 0, "deleted": 0, "absent": 0, "moved": 0, "kept": 0, "failed": 0, "deferred": 0}
+    # The most recently merged PR of a branch decides: an older one has an older head. The list is in
+    # update order, and a comment on an old PR moves it up, so pick by merged_at, not by list order.
+    newest = {}
+    for pr in closed:
+        found = _cleanup_candidate(pr, repo)
+        if found is None:
+            continue
+        facts, _head = found
+        ref = facts["head_ref"]
+        if facts["from_fork"] or not _ref_name_ok(ref):
+            continue
+        if ref not in newest or pr["merged_at"] > newest[ref][0]["merged_at"]:
+            newest[ref] = (pr, found)
+    rows = []
+    for ref, (pr, (facts, head)) in newest.items():
+        counts["checked"] += 1
+        try:
+            branch = gh.get("/repos/%s/branches/%s" % (repo, urllib.parse.quote(ref, safe="")))
+        except ApiError as exc:
+            if exc.status == 404:
+                counts["absent"] += 1
+                continue
+            outcome = _failed(exc)
+        except Exception as exc:
+            outcome = _failed(exc)
+        else:
+            commit = branch.get("commit") if isinstance(branch, dict) else None
+            sha = commit.get("sha") if isinstance(commit, dict) else None
+            if not isinstance(sha, str) or sha.lower() != head:
+                counts["moved"] += 1
+                continue
+            if branch.get("protected") is not False:
+                outcome = "kept:protected"
+            elif counts["deleted"] >= CLEANUP_MAX_DELETES:
+                counts["deferred"] += 1
+                continue
+            else:
+                outcome = _delete_head_branch(gh, repo, facts, head, dry_run=dry_run)
+        if outcome in ("deleted", "would_delete"):
+            counts["deleted"] += 1
+        elif outcome == "gone":
+            counts["absent"] += 1
+        elif outcome.startswith("failed:"):
+            counts["failed"] += 1
+        else:
+            counts["kept"] += 1
+        rows.append((pr.get("number"), ref, outcome))
+    for row in rows:
+        print("%s: pr=%s branch=%s %s" % ((BRANCH_CLEANUP_PREFIX,) + row))
+    lines = ["| PR | branch | result |", "|---|---|---|"] + ["| #%s | `%s` | `%s` |" % row for row in rows]
+    _append(env.get("GITHUB_STEP_SUMMARY"), "\n".join(lines) + "\n")
+    print("%s: %s dry_run=%s" % (
+        BRANCH_CLEANUP_PREFIX, " ".join("%s=%d" % kv for kv in counts.items()), "true" if dry_run else "false"))
+    return 0
+
+
 def _ensure_files(gh, facts, repo, pr):
     """gather_pr skips the file list of a draft; the labels need it anyway."""
     if isinstance(facts.get("files"), list) or facts.get("pr_state") != "open":
@@ -612,11 +810,48 @@ def _open_items_comment(gh, repo, pr, body):
         return "failed:none"
 
 
+ISSUE_CLOSE_PREFIX = "review-loop-issue-close"
+
+
+def _close_linked_issues(gh, repo, merged_now, dry_run, summary_path):
+    """After the merges: close the open issues that merged PRs link as "closes". Returns the warning count.
+
+    Never raises and never changes the exit code: a merge that succeeded stays a success and is not
+    tried again. Every failure is one log line, a ::warning:: annotation and a warning block in the
+    step summary. A dry run only lists would_close."""
+    try:
+        out = linked_issues.close_linked_issues(gh, repo, merged_now, dry_run=dry_run)
+    except Exception as exc:  # no message, it may echo request data
+        out = {"rows": [("-", "-", "failed:%s" % type(exc).__name__)], "counts": {"failed": 1}}
+    rows, counts = out["rows"], out["counts"]
+    for pr, issue, result in rows:
+        print("%s: pr=%s issue=%s %s" % (ISSUE_CLOSE_PREFIX, pr, issue, result))
+    print("%s: %s dry_run=%s" % (
+        ISSUE_CLOSE_PREFIX, " ".join("%s=%d" % kv for kv in counts.items()), "true" if dry_run else "false"))
+    lines = []
+    if rows:
+        lines += ["", "#### Linked issues", "", "| merged PR | issue | result |", "|---|---|---|"]
+        lines += ["| #%s | #%s | `%s` |" % row for row in rows]
+    failed = counts.get("failed", 0)
+    if failed:
+        text = (
+            "%d linked-issue step(s) failed after the merge; see the rows above. The merge itself succeeded and is"
+            " not retried; the next run tries the issue again. A 403 means the job lacks issues: write." % failed
+        )
+        print("::warning title=%s::%s" % (ISSUE_CLOSE_PREFIX, text))
+        lines += ["", "> [!WARNING]", "> " + text]
+    if lines:
+        _append(summary_path, "\n".join(lines) + "\n")
+    return failed
+
+
 def cmd_auto_merge(args, env, http):
     """Label every open PR by its path rules and merge the ordinary (not L3) ones that are ready.
 
     Each merge pins the evaluated head SHA. A merged PR gets a summary comment. Label problems and
     merge refusals are outcomes (exit 0); a failed read is exit 1, after the other PRs were handled.
+    Last, unless close_linked_issues is off, it closes the open issues that merged PRs link as
+    "closes" (linked_issues.py): the PRs merged here and the recently merged ones, whoever merged them.
     """
     repo = env.get("GITHUB_REPOSITORY")
     cfg = auto_merge.Config(
@@ -640,7 +875,9 @@ def cmd_auto_merge(args, env, http):
     tier1_dry = bool(cfg.tier1) and not cfg.tier1.enforce
     dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true" or tier1_dry
     do_merge = env.get("REVIEW_LOOP_MERGE", "true") != "false"
+    delete_head = env.get("REVIEW_LOOP_DELETE_HEAD_BRANCH") == "true"
     create = env.get("REVIEW_LOOP_CREATE_LABELS", "true") != "false"
+    close_issues = env.get("REVIEW_LOOP_CLOSE_LINKED_ISSUES", "true") != "false"
     own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
     gh = GitHub(env, http)
     if args.pr is not None:
@@ -648,6 +885,7 @@ def cmd_auto_merge(args, env, http):
     else:
         numbers, dropped = open_prs(gh.get, repo, rotation=int(time.time()) // 3600)
     rows, errors, merged, warnings, notice_warnings, cache = [], 0, 0, 0, 0, {}
+    merged_now = {}
     for pr in numbers:
         try:
             facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post)
@@ -697,6 +935,7 @@ def cmd_auto_merge(args, env, http):
             result, sha = _merge_commit(gh, repo, pr, head, method)
             if result == "merged":
                 merged += 1
+                merged_now[pr] = sha
                 summary = auto_merge.merge_summary(facts, verdict, sha)
                 try:
                     gh.post("/repos/%s/issues/%d/comments" % (repo, pr), {"body": summary})
@@ -704,17 +943,25 @@ def cmd_auto_merge(args, env, http):
                     warnings += 1
                     print("%s: warning: pr=%s merge summary not posted (%s)" % (AUTO_MERGE_PREFIX, pr, exc.status))
                 _append(env.get("GITHUB_STEP_SUMMARY"), "\n#### PR #%s\n\n%s\n" % (pr, summary))
+                if delete_head:
+                    outcome = _delete_head_branch(gh, repo, facts, head)
+                    if outcome.startswith("failed:"):
+                        warnings += 1
+                    print("%s: pr=%s head branch %s" % (AUTO_MERGE_PREFIX, pr, outcome))
         rows.append((pr, head[:12] or "-", "L%d" % verdict["tier"], label_note, result))
     lines = ["| PR | head | tier | labels | result |", "|---|---|---|---|---|"]
     lines += ["| #%s | `%s` | %s | `%s` | `%s` |" % row for row in rows]
     _append(env.get("GITHUB_STEP_SUMMARY"), "\n".join(lines) + "\n")
     for row in rows:
         print("%s: pr=%s head=%s tier=%s labels=%s result=%s" % ((AUTO_MERGE_PREFIX,) + row))
+    issue_warnings = 0
+    if close_issues:
+        issue_warnings = _close_linked_issues(gh, repo, merged_now, dry_run, env.get("GITHUB_STEP_SUMMARY"))
     print(
         "%s: evaluated=%d merged=%d dropped_prs=%d read_errors=%d label_warnings=%d dry_run=%s merge=%s"
-        " notice_warnings=%d%s"
+        " notice_warnings=%d issue_close_warnings=%d%s"
         % (AUTO_MERGE_PREFIX, len(rows), merged, dropped, errors, warnings,
-           "true" if dry_run else "false", "true" if do_merge else "false", notice_warnings,
+           "true" if dry_run else "false", "true" if do_merge else "false", notice_warnings, issue_warnings,
            (" tier1=%s tier1_mode=%s" % (",".join(sorted(cfg.tier1.classes)),
             "enforce" if cfg.tier1.enforce else "dry_run")) if cfg.tier1 else "")
     )
@@ -752,6 +999,7 @@ def main(argv=None, env=None, http=None, clock=None):
     sub.add_parser("sweep-deliver").add_argument("--in", dest="infile", required=True)
     sub.add_parser("dependabot-merge").add_argument("--pr", type=int, default=None)
     sub.add_parser("auto-merge").add_argument("--pr", type=int, default=None)
+    sub.add_parser("branch-cleanup")
     args = parser.parse_args(argv)
     if args.cmd == "verify" and args.envelope and (args.timestamp is not None or args.signature is not None):
         parser.error("--envelope carries its own timestamp and signature")
@@ -772,6 +1020,8 @@ def main(argv=None, env=None, http=None, clock=None):
             return cmd_dependabot_merge(args, env, http)
         if args.cmd == "auto-merge":
             return cmd_auto_merge(args, env, http)
+        if args.cmd == "branch-cleanup":
+            return cmd_branch_cleanup(args, env, http)
         return cmd_deliver(args, env, http)
     except ApiError as exc:
         print("review-loop: GitHub API read failed: %s" % exc)

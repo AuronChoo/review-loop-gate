@@ -1,0 +1,99 @@
+name: Review Loop Branch Cleanup
+
+# Deletes head branches that merged pull requests left behind. Opt-in: a caller adds it as a second
+# job of its sweep workflow, on the same schedule, and grants contents: write. It reads the 100 most
+# recently updated closed PRs; for each merged one whose branch still exists in this repository, is
+# not protected and still points at the merged head, it deletes the branch with one atomic GraphQL
+# updateRefs call (beforeOid = the merged head). It never deletes the base or default branch, a fork
+# branch, a branch moved after the merge, or a branch another open PR uses as its base or head. This
+# picks up branches that delete_head_branch kept (kept:in_use, failed:<status>). No secrets.
+
+on:
+  workflow_call:
+    inputs:
+      gate_repository:
+        description: owner/name of the repository that holds the gate code. The caller's github.token must be able to read it.
+        type: string
+        required: true
+      gate_ref:
+        description: Full commit SHA of gate_repository to run.
+        type: string
+        required: true
+      dry_run:
+        description: List what would be deleted; delete nothing.
+        type: boolean
+        default: false
+      runs_on:
+        description: 'JSON value for the job''s runs-on, read with fromJSON. Default "ubuntu-24.04" (a GitHub-hosted runner). A self-hosted caller passes a JSON array of labels, e.g. ["self-hosted","linux"].'
+        type: string
+        default: '"ubuntu-24.04"'
+
+permissions: {}
+
+jobs:
+  review-loop-branch-cleanup:
+    name: review-loop-branch-cleanup
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+    concurrency:
+      group: review-loop-branch-cleanup-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Fetch the pinned gate code
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GATE_REPOSITORY: ${{ inputs.gate_repository }}
+          GATE_REF: ${{ inputs.gate_ref }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$GATE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "review-loop: gate_repository must be owner/name" >&2
+            exit 1
+          fi
+          if ! [[ "$GATE_REF" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+            echo "review-loop: gate_ref must be a full lowercase commit SHA" >&2
+            exit 1
+          fi
+
+          askpass="$RUNNER_TEMP/review-loop-askpass.sh"
+          cleanup() {
+            rm -f "$askpass"
+          }
+          trap cleanup EXIT
+          cat >"$askpass" <<'SH'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' x-access-token ;;
+            *Password*) printf '%s\n' "$GH_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod 700 "$askpass"
+
+          rm -rf gate
+          git init -q gate
+          git -C gate remote add origin "https://github.com/${GATE_REPOSITORY}.git"
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git -C gate -c credential.helper= fetch -q --depth=1 --no-tags --no-recurse-submodules origin "$GATE_REF"
+          unset GH_TOKEN
+          rm -f "$askpass"
+          git -C gate checkout -q --detach FETCH_HEAD
+          test "$(git -C gate rev-parse HEAD)" = "$GATE_REF"
+          if git -C gate config --local --get-regexp '(^credential\.|\.extraheader$)' >/dev/null; then
+            echo "credential material persisted in gate repository config" >&2
+            exit 1
+          fi
+
+      - name: Delete merged head branches
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_LOOP_DRY_RUN: ${{ inputs.dry_run }}
+        run: /usr/bin/python3 -I -S -B gate/ops/review-loop-gate/run_gate.py branch-cleanup

@@ -6,7 +6,8 @@ name: Review Loop Auto Merge
 # firmware, the caller's l3_paths, a file outside the caller's l0/l1/l2_paths allowlists when they
 # are set, or a risk:L3 label) gets the approval label and is never merged
 # here, unless the caller sets merge_l3 (then L3 merges under the same conditions). Rules: ops/review-loop-gate/review_loop_gate/path_rules.json. Every merge pins the evaluated
-# head SHA and is followed by a summary comment on the PR. No secrets.
+# head SHA and is followed by a summary comment on the PR. After the merges it closes the open issues
+# that merged PRs link as "closes" (close_linked_issues; see README). No secrets.
 
 on:
   workflow_call:
@@ -73,6 +74,14 @@ on:
         default: true
       merge:
         description: Merge ready PRs. Off means label only.
+        type: boolean
+        default: true
+      delete_head_branch:
+        description: After a merge, delete the PR's head branch (same repository only; one atomic updateRefs call with beforeOid = the merged head, so a branch moved by a later push is kept). GitHub's own setting does not act on a github.token merge.
+        type: boolean
+        default: false
+      close_linked_issues:
+        description: After the merges, close the open issues of this repository that merged PRs link as "closes" (GitHub's closingIssuesReferences), with a comment naming the PR and the merge commit. Covers the PRs merged here and recently merged ones, whoever merged them. See README.
         type: boolean
         default: true
       merge_l3:
@@ -190,6 +199,8 @@ jobs:
           REVIEW_LOOP_CREATE_LABELS: ${{ inputs.create_labels }}
           REVIEW_LOOP_MERGE: ${{ inputs.merge }}
           REVIEW_LOOP_MERGE_L3: ${{ inputs.merge_l3 }}
+          REVIEW_LOOP_DELETE_HEAD_BRANCH: ${{ inputs.delete_head_branch }}
+          REVIEW_LOOP_CLOSE_LINKED_ISSUES: ${{ inputs.close_linked_issues }}
           REVIEW_LOOP_BLOCK_ON: ${{ inputs.block_on }}
           REVIEW_LOOP_MERGE_METHOD: ${{ inputs.merge_method }}
           REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
