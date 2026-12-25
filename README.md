@@ -224,7 +224,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - PR open、不是 fork、不是 draft、head 是完整 SHA、base 是默认分支、`mergeable` 为 true。
 - 等级不是 L3（`tier_l3`；调用方设 `merge_l3: true` 时不检查这一项）；PR 上没有审批标签（`approval_label`）；没有 `hold_labels` 中的标签（`hold_label`，默认 `do-not-merge,needs-decision,blocked,hold,wip`，不分大小写）。
 - **没有待决项**（`open_decision_items`）：PR 正文里没有未勾选的任务项（`- [ ]`、`* [ ]`、`1. [ ]`，HTML 注释与代码块里的不算，PR 模板的风险分级选项框也不算，见下文）。要把待决事项挂在 PR 上，就写成未勾选的任务项或贴 hold 标签。
-- 恰好一条 Codex 状态标记，`completed` 且针对当前 head；Codex 审过的不同 commit 数不超过该等级的轮数上限（`over_round_cap`）。
+- 恰好一条 Codex 状态标记，`completed` 且针对当前 head；Codex 审过的不同 commit 数不超过该等级的轮数上限（`over_round_cap`）。轮数除了 Codex 的 PR review、`Reviewed commit` 回执和总结评论当前的标记，还读总结评论的**编辑历史**（GraphQL `userContentEdits`）：Codex 没有发现时只原地改写总结评论，下一次改写会抹掉上一轮，所以历史里每个标为 `completed` 的 commit 都算一轮。编辑历史读不到或分页不完整时不合并（`review_rounds_unknown`），绝不按不完整的轮数做决定。结果行带 `rounds=`（读不全时为 `unknown`）和 `cap=`。
 - **CI 绿**（`none`、`pending`、`unknown`、`red` 都不算；没有 CI 的 repo 永远不会自动合并）。
 - **未解决的 Codex P1 为 0**（读法与 sweep、dependabot-merge 相同；读不全时按保守口径）。`block_on: any` 时标记里 `has_unresolved_findings` 不是 false 也挡。
 - **共用文件已更新 base**：head 落后 base 且 base 自分岔点后改过的文件与本 PR 有交集时不合并（`base_overlap`），先更新 base（rebase 或 merge 皆可）再让闸门重跑；落后但交集未知（compare 读不到，或 base 改了 300 个以上文件）也不合并（`base_overlap_unknown`）。只落后、没有交集照常合并；base 已并入 head（`behind_by` 为 0）视为已更新。读法与 sweep 的 `rebase_required` 相同。

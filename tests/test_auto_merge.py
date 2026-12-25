@@ -36,6 +36,15 @@ def marker_body(sha=HEAD, status="completed", unresolved=False):
     )
 
 
+def edits_page(bodies, cursor=None, total=None):
+    """One GraphQL userContentEdits page: each body is the whole comment as one edit left it."""
+    return {"data": {"node": {"userContentEdits": {
+        "totalCount": len(bodies) if total is None else total,
+        "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor},
+        "nodes": [{"diff": b} for b in bodies],
+    }}}}
+
+
 def facts(**kw):
     f = {
         "repo": REPO,
@@ -50,6 +59,7 @@ def facts(**kw):
         "mergeable": True,
         "comments": [{"actor": CODEX, "body": marker_body()}],
         "reviewed": [HEAD],
+        "reviewed_complete": True,
         "ci": model.CI_GREEN,
         "p1_open": 0,
         "labels": [],
@@ -367,7 +377,7 @@ class FakeGitHub(object):
         self.label_create_code = 201
         self.put_code = 200
         self.refs, self.ref_deletes, self.update_refs_error = {}, [], None
-        self.closed, self.protected = [], set()
+        self.closed, self.protected, self.edits = [], set(), {}
         self.routes["/repos/%s" % REPO] = {"node_id": "R_repo", "full_name": REPO}
 
     def add_pr(self, n, files, previous=None, compare=None, **kw):
@@ -382,7 +392,7 @@ class FakeGitHub(object):
         self.routes.update(
             {
                 "/repos/%s/pulls/%d" % (REPO, n): pr,
-                "/repos/%s/issues/%d/comments" % (REPO, n): [{"user": {"login": CODEX}, "body": marker_body(head)}],
+                "/repos/%s/issues/%d/comments" % (REPO, n): [{"user": {"login": CODEX}, "node_id": "IC_%d" % n, "body": marker_body(head)}],
                 "/repos/%s/commits/%s/check-runs" % (REPO, head): {
                     "check_runs": [
                         {"id": 1, "name": "test", "status": "completed", "conclusion": "success", "started_at": "2026-01-01T00:00:00Z"},
@@ -426,6 +436,12 @@ class FakeGitHub(object):
         if method == "POST" and path == "/graphql" and "closingIssuesReferences" in data["query"]:
             return 200, json.dumps({"data": {"repository": {
                 "defaultBranchRef": {"name": "main"}, "pullRequest": None, "pullRequests": {"nodes": []}}}}).encode("utf-8")
+        if method == "POST" and path == "/graphql" and "userContentEdits" in data["query"]:
+            # The edit history of the Codex summary comment: by default a comment that was never edited.
+            reply = self.edits.get(data["variables"]["id"], edits_page([]))
+            if isinstance(reply, dict) and "pages" in reply:
+                reply = reply["pages"][data["variables"]["after"]]
+            return 200, json.dumps(reply).encode("utf-8")
         if method == "POST" and path == "/graphql":
             page = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}
             return 200, json.dumps(page).encode("utf-8")

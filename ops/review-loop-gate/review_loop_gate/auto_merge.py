@@ -23,7 +23,11 @@ With the caller's l0/l1/l2_paths allowlists set, the tier is the highest over th
 file on no list is L3, and a risk:Lx label can only raise the tier (sweep.tier_of).
 
 Input is the facts dict of sweep_facts.gather_pr (github_facts.gather_facts plus mergeable, labels,
-body, files, previous_files, p1_open, reviewed).
+body, files, previous_files, p1_open, reviewed, reviewed_complete).
+
+Review rounds are the distinct commits in `reviewed`. They gate the merge only when `reviewed_complete`
+is True (sweep_facts.marker_history read the whole edit history of the Codex summary comment);
+otherwise the count is a lower bound and the PR is held (review_rounds_unknown).
 """
 
 import hashlib
@@ -72,6 +76,7 @@ REASONS = frozenset(
         "codex_review_stale_head",
         "codex_review_in_progress",
         "over_round_cap",
+        "review_rounds_unknown",
         "ci_not_green",
         "p1_unknown",
         "unresolved_p1",
@@ -236,7 +241,7 @@ def base_state(f):
 def evaluate(facts, cfg):
     """{"decision": "merge"|"skip", "reason": first failing reason or READY, "reasons": [...],
     "tier": 0..3, "paths": classification, "labels": (add, remove), "open_items": n,
-    "open_item_list": [{"line", "text"}]}"""
+    "open_item_list": [{"line", "text"}], "rounds": n, "round_cap": n, "rounds_complete": bool}"""
     f = facts if isinstance(facts, dict) else {}
     reasons = []
     if f.get("pr_state") != "open":
@@ -279,8 +284,15 @@ def evaluate(facts, cfg):
         reasons.append("codex_review_stale_head")
     elif marker.get("status") != "completed":
         reasons.append("codex_review_in_progress")
-    if _rounds(f.get("reviewed")) > ROUND_CAPS[pr_tier]:
+    rounds, cap = _rounds(f.get("reviewed")), ROUND_CAPS[pr_tier]
+    rounds_complete = f.get("reviewed_complete") is True
+    if rounds > cap:
+        # Already over the cap on what is known; rounds that could not be read only add to it.
         reasons.append("over_round_cap")
+    elif not rounds_complete:
+        # The edit history of the Codex summary comment was not read in full, so `rounds` is a lower
+        # bound. Fail closed: never merge on a partial count.
+        reasons.append("review_rounds_unknown")
 
     ci = f.get("ci")
     if ci != model.CI_GREEN:
@@ -309,7 +321,9 @@ def evaluate(facts, cfg):
         "labels": plan_labels(f, cfg, pr_tier, cls),
         "open_items": items,
         "open_item_list": item_list,
-        "rounds": _rounds(f.get("reviewed")),
+        "rounds": rounds,
+        "round_cap": cap,
+        "rounds_complete": rounds_complete,
     }
     if reasons:
         out.update(decision=SKIP, reason=reasons[0], reasons=reasons)
