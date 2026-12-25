@@ -146,7 +146,10 @@ def _resolve(short, full_shas):
 
 
 def reviewed_commits(comments, reviews, marker, full_shas):
-    """Commits Codex finished reviewing: its PR reviews, its 'Reviewed commit' receipts, a completed marker."""
+    """Commits Codex finished reviewing: its PR reviews, its 'Reviewed commit' receipts, a completed marker.
+
+    The marker here is the summary comment as it is now; gather_pr adds the rounds that earlier versions
+    of that comment marked completed (marker_history)."""
     out = []
     for r in reviews:
         if isinstance(r, dict) and (r.get("user") or {}).get("login") == CODEX_LOGIN:
@@ -163,6 +166,96 @@ def reviewed_commits(comments, reviews, marker, full_shas):
     if isinstance(marker, dict) and marker.get("status") == "completed":
         out.append(_resolve(marker["commit_sha"], full_shas))
     return out
+
+
+EDITS_QUERY = (
+    "query($id:ID!,$after:String){node(id:$id){... on IssueComment{userContentEdits(first:100,after:$after)"
+    "{totalCount pageInfo{hasNextPage endCursor} nodes{diff}}}}}"
+)
+MAX_EDIT_PAGES = 10
+
+
+def edits_page(data):
+    """(bodies on this page, next cursor or None, totalCount), or None when the reply is unusable.
+
+    Each userContentEdits node carries in `diff` the whole comment body as that edit left it. Unusable:
+    GraphQL errors, a node that is not an IssueComment, a missing or odd totalCount or pageInfo, a page
+    that says hasNextPage without a cursor, or an edit without a body (GitHub drops the body of an edit
+    whose history entry was deleted), because any of them could hide a completed round.
+    """
+    if not isinstance(data, dict) or data.get("errors"):
+        return None
+    try:
+        conn = data["data"]["node"]["userContentEdits"]
+        nodes, info, total = conn["nodes"], conn["pageInfo"], conn["totalCount"]
+    except (KeyError, TypeError):
+        return None
+    if not isinstance(nodes, list) or not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool):
+        return None
+    if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+        return None
+    cursor = None
+    if info["hasNextPage"]:
+        cursor = info.get("endCursor")
+        if not isinstance(cursor, str) or not cursor:
+            return None
+    bodies = [n.get("diff") if isinstance(n, dict) else None for n in nodes]
+    if not all(isinstance(b, str) for b in bodies):
+        return None
+    return bodies, cursor, total
+
+
+def comment_edit_bodies(api_post, node_id, max_pages=MAX_EDIT_PAGES):
+    """Every body the comment has had, from its whole edit history; None unless all of it was read.
+
+    None when a page is unusable, the pages run out before the last one, or the number of edits read
+    differs from totalCount. A comment that was never edited has no edits: [].
+    """
+    bodies, cursor = [], None
+    for _ in range(max_pages):
+        try:
+            page = edits_page(api_post("/graphql", {"query": EDITS_QUERY, "variables": {"id": node_id, "after": cursor}}))
+        except ApiError:
+            return None
+        if page is None:
+            return None
+        found, cursor, total = page
+        bodies += found
+        if cursor is None:
+            return bodies if len(bodies) == total else None
+    return None
+
+
+def marker_history(api_post, comments, full_shas):
+    """(commits, complete): commits that any earlier version of the Codex summary comment marked completed.
+
+    Codex reports a round without findings by editing its summary comment in place, so the next edit
+    erases that round from the comment; only the edit history still has it. complete is False when the
+    history of a Codex comment that carries the marker cannot be read in full (no GraphQL access, no
+    node id, an unusable or partial reply) or one of its versions has a marker that does not parse: the
+    round count is then a lower bound, and nothing may be decided from it (auto_merge:
+    review_rounds_unknown). With no such comment there is nothing to read: ([], True).
+    """
+    out, complete = [], True
+    for c in comments:
+        if not (c.get("actor") == CODEX_LOGIN and isinstance(c.get("body"), str) and MARKER in c["body"]):
+            continue
+        node_id = c.get("node_id")
+        bodies = None
+        if api_post is not None and isinstance(node_id, str) and node_id:
+            bodies = comment_edit_bodies(api_post, node_id)
+        if bodies is None:
+            complete = False
+            continue
+        for body in bodies:
+            if MARKER not in body:
+                continue
+            state = parse_review_state(body)
+            if state is None:
+                complete = False
+            elif state["status"] == "completed":
+                out.append(_resolve(state["commit_sha"], full_shas))
+    return out, complete
 
 
 def requested_at(comments):
@@ -432,7 +525,9 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None, read_fix_round
     marker, marker_at = _codex_marker(comments)
     facts["marker"], facts["marker_updated_at"] = marker, marker_at
     reviews = paged(api_get, "/repos/%s/pulls/%d/reviews" % (repo, pr))
-    facts["reviewed"] = reviewed_commits(comments, reviews, marker, full)
+    history, history_complete = marker_history(api_post, comments, full)
+    facts["reviewed"] = reviewed_commits(comments, reviews, marker, full) + history
+    facts["reviewed_complete"] = history_complete
     facts["requested_at"] = requested_at(comments)
     threads = None
     if api_post is not None:
