@@ -39,6 +39,7 @@
 - 本 repo 自用的 `claude-pr-review.yml` 会检出 PR head，但不执行其中的代码：Claude 只有 `Read`、`Grep`、`Glob`，且限制在 checkout 内。fork PR 不跑；job 不读任何 secret，用 GitHub 的 OIDC 身份换短期 token；写权限只有 `pull-requests: write`（留言）与 `id-token: write`。能向本 repo 推分支的人可以在 PR 里改这个 workflow，所以这项限制防不住有写权限的人。PR 内容可能影响审查意见（见下一条）。
 - `review_mode` 不是 `codex` 时，Claude 的审查成为合并条件，以下风险仍在：
   - PR 内容可能误导 Claude，使它不报告 P1（prompt injection）。代码注释、文档与 commit message 都来自 PR，都能对 Claude 下提示。`claude` 只靠这一次审查合并；`either` 在 Codex 于 `either_wait_minutes`（默认 60 分钟）内没有审查时也是。`both` 仍需 Codex。L3、CI 与标签的条件不变。
+  - `claude_block_on` 为 `p1`（`block_on` 为默认的 `p1` 时，不设也是这样）时，Claude 的 P2、P3 不挡合并。严重程度由 Claude 判断，PR 内容可能误导它把 P1 写成 P2。`any` 会挡住每个有发现的结果，但挡不住「没有发现」的误判。Claude 报的 P1 不受这个输入影响；值不合法时不合并。
   - 有 repo 写权限的人可以绕过：例如用同一分支对另一个含恶意 workflow 的 base 开 PR，或删除有 P1 的运行记录。
   - 改了 PR 的 base 之后，同一 head 先前的审查仍然算。Codex 的审查也是这样。
   - workflow 的来源只按 PR 当前的改动文件判断。堆叠 PR（base 是另一个 PR 的分支）的审查 workflow 可能来自那个 base，而不在本 PR 的改动文件里。base 改回默认分支后，同一 head 在旧 base 上得到的结果仍然算。

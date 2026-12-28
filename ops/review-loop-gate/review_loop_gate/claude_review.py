@@ -16,7 +16,7 @@ gather() reads, everything else is pure. With review_mode "codex" (the default) 
 import datetime
 from urllib.parse import quote
 
-from .dependabot_merge import is_dependabot
+from .dependabot_merge import BLOCK_ON, is_dependabot
 from .github_facts import ApiError, paged
 from .marker import FULL_SHA_RE, sha_eq
 
@@ -75,6 +75,14 @@ def parse_wait(value):
     if not (text.isascii() and text.isdigit() and len(text) <= 4 and int(text) <= MAX_WAIT_MINUTES):
         raise ConfigError("either_wait_minutes must be 0..%d" % MAX_WAIT_MINUTES)
     return int(text)
+
+
+def parse_block_on(value, default):
+    """claude_block_on: which Claude findings block, p1 or any. Unset: default. A Claude P1 blocks with either value."""
+    block_on = (value or "").strip() or default
+    if block_on not in BLOCK_ON:
+        raise ConfigError("claude_block_on must be p1 or any")
+    return block_on
 
 
 def _epoch(value):
