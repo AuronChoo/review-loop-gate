@@ -504,11 +504,11 @@ def gate_sent(statuses):
     )
 
 
-def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None, read_fix_round=False):
+def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None, read_fix_round=False, review=None):
     raw = api_get("/repos/%s/pulls/%d" % (repo, pr))
     if not isinstance(raw, dict):
         raise ApiError("pull request payload is not an object")
-    facts = gather_facts(api_get, repo, pr, True, own_workflows=own_workflows, raw_pr=raw)
+    facts = gather_facts(api_get, repo, pr, True, own_workflows=own_workflows, raw_pr=raw, review=review)
     facts["updated_at"] = epoch(raw.get("updated_at"))
     facts["mergeable"] = raw.get("mergeable") if isinstance(raw.get("mergeable"), bool) else None
     facts["labels"] = [l.get("name") for l in raw.get("labels") or [] if isinstance(l, dict)]

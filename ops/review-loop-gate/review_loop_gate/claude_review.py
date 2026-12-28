@@ -195,6 +195,12 @@ def gather(api_get, repo, facts):
     )
 
 
+def not_ci(mode):
+    """For gather_pr(review=...): with a mode that needs the Claude workflow, its green check is not CI. Else a
+    repository without CI, or a head whose CI did not start, would look green. Codex mode: no change."""
+    return None if mode == CODEX else (JOB_NAME, WORKFLOW_PATH)
+
+
 def attach(api_get, repo, facts, mode):
     """Add facts["claude"] when the mode needs it. Not for a PR that nothing lands here: closed, draft, fork, Dependabot."""
     if mode == CODEX or facts.get("pr_state") != "open" or facts.get("draft") or facts.get("from_fork"):

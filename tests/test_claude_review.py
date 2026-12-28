@@ -432,6 +432,33 @@ class AutoMergeEndToEnd(unittest.TestCase):
         self.assertFalse([p for _m, p in self.gh.calls if "claude-pr-review" in p or p.endswith("filter=all")])
         self.assertIn("Codex review: completed on this head; review rounds: 1", json.dumps(self.gh.posts))
 
+    def test_the_green_check_of_the_claude_review_is_not_ci(self):
+        ci = {"id": 1, "name": "test", "status": "completed", "conclusion": "success"}
+        mine = {"id": 5, "name": cr.JOB_NAME, "status": "completed", "conclusion": "success"}
+        main_ci = {"name": "Main CI", "path": ".github/workflows/ci.yml", "state": "active"}
+        review = {"name": "Claude PR Review", "path": cr.WORKFLOW_PATH, "state": "active"}
+        cases = [  # check runs, workflows of the repository, result
+            ([mine], [review], "skip:ci_none"),
+            ([mine], [review, main_ci], "skip:ci_pending"),
+            ([mine, ci], [review, main_ci], "merged"),
+            ([dict(mine, status="in_progress", conclusion=None), ci], [review, main_ci], "skip:ci_pending"),
+            ([dict(mine, conclusion="failure"), ci], [review, main_ci], "skip:ci_red"),
+            ([dict(mine, conclusion="failure")], [review], "skip:ci_red"),
+        ]
+        for mode, (checks, workflows, want) in itertools.product(("either", "both", "claude"), cases):
+            self.gh = tam.FakeGitHub()
+            self.add([run()], {1: [job()]})
+            self.gh.routes["/repos/%s/commits/%s/check-runs" % (REPO, HEAD)] = {"check_runs": checks}
+            self.gh.routes["/repos/%s/actions/workflows" % REPO] = {"workflows": workflows}
+            self.assertEqual(self.result(mode), want, (mode, want))
+        # a failed Claude review has a green check too: Codex alone does not make up for the missing CI
+        self.gh = tam.FakeGitHub()
+        self.add([run()], {1: [job(None)]})
+        self.gh.routes["/repos/%s/commits/%s/check-runs" % (REPO, HEAD)] = {"check_runs": [mine]}
+        self.gh.routes["/repos/%s/actions/workflows" % REPO] = {"workflows": [review]}
+        self.assertEqual(self.result("either"), "skip:ci_none")
+        self.assertEqual(self.result("codex"), "merged")  # as before this input existed
+
     def test_a_bad_mode_is_a_configuration_error(self):
         self.add([run()], {1: [job()]})
         for kw in ({"REVIEW_LOOP_REVIEW_MODE": "any"}, {"REVIEW_LOOP_EITHER_WAIT_MINUTES": "soon"}):

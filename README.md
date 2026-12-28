@@ -320,6 +320,8 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 
 「等 CI」：Claude 的 job 本身是一个 check。它没有结束时，CI 不算绿（`ci_pending`）。
 
+Claude 的 check 只能挡住合并，不能代替 CI：在 `either`／`both`／`claude` 模式里，auto-merge 不把它的成功算作 CI 绿。没有其他 check 或 status 时，结果是 `ci_none` 或 `ci_pending`，不合并。`codex` 模式的 CI 判断没有改动：那里它与其他 check 一样计入，所以没有 CI 的 repo 若装了这个 workflow，CI 会算绿。
+
 `either` 的等待：
 
 - Claude 有运行记录，所以 gate 知道它是否还在跑，会一直等到它结束。

@@ -159,7 +159,7 @@ def _merge_of(api_get, repo, raw_pr, head):
     return merge if any(isinstance(p, dict) and _full_sha(p.get("sha")) == head for p in parents) else None
 
 
-def ci_without_results(api_get, repo, pr, own_workflows=()):
+def ci_without_results(api_get, repo, pr, own_workflows=(), own_path=None):
     """CI_NONE when neither the default branch nor the PR itself brings an Actions workflow.
 
     Dependabot's managed workflows (path under dynamic/dependabot/) never run as pull-request CI and
@@ -167,14 +167,15 @@ def ci_without_results(api_get, repo, pr, own_workflows=()):
     still start, so that is CI_PENDING. The workflow list reflects the default branch, so a PR that
     adds or touches a file under .github/workflows/ is CI_PENDING too. An unreadable list is CI_UNKNOWN.
     """
-    own = set(own_workflows)
+    own = set(own_workflows)  # by name; own_path is the path of 1 more workflow that is not CI
     try:
         workflows = paged(api_get, "/repos/%s/actions/workflows" % repo, key="workflows")
     except Exception:
         return model.CI_UNKNOWN
     if not all(isinstance(w, dict) for w in workflows):
         return model.CI_UNKNOWN
-    if any(w.get("state") == "active" and w.get("name") not in own and not _dependabot(w) for w in workflows):
+    others = [w for w in workflows if w.get("name") not in own and not _dependabot(w) and (own_path is None or w.get("path") != own_path)]
+    if any(w.get("state") == "active" for w in others):
         return model.CI_PENDING
     try:
         files = paged(api_get, "/repos/%s/pulls/%d/files" % (repo, pr))
@@ -214,7 +215,18 @@ def identity_facts(pr):
     }
 
 
-def gather_facts(api_get, repo, pr, webhook_configured, own_workflows=(), raw_pr=None):
+def _has_ci_result(runs, statuses, review):
+    """Whether a check or status of something else than the review loop is there. review: (job name, workflow
+    path) of a review whose own green check is no CI result; while it runs or is red it still counts."""
+    foreign = _foreign_runs(runs)
+    if review is not None:
+        mine = [r for r in foreign if r.get("name") == review[0]]
+        if mine and ci_state(mine, [])[0] == model.CI_GREEN:
+            foreign = [r for r in foreign if r.get("name") != review[0]]
+    return bool(foreign or _foreign_statuses(statuses))
+
+
+def gather_facts(api_get, repo, pr, webhook_configured, own_workflows=(), raw_pr=None, review=None):
     if raw_pr is None:
         raw_pr = api_get("/repos/%s/pulls/%d" % (repo, pr))
     facts = {"repo": repo, "pr": pr, "webhook_configured": bool(webhook_configured)}
@@ -231,8 +243,8 @@ def gather_facts(api_get, repo, pr, webhook_configured, own_workflows=(), raw_pr
     if merge is not None:
         merge_runs, merge_statuses = _ci_results(api_get, repo, merge)
         runs, statuses = runs + merge_runs, statuses + merge_statuses
-    if _foreign_runs(runs) or _foreign_statuses(statuses):
+    if _has_ci_result(runs, statuses, review):
         facts["ci"], facts["failing"] = ci_state(runs, statuses)
     else:
-        facts["ci"] = ci_without_results(api_get, repo, pr, own_workflows)
+        facts["ci"] = ci_without_results(api_get, repo, pr, own_workflows, review[1] if review else None)
     return facts

@@ -812,7 +812,8 @@ def cmd_auto_merge(args, env, http, clock=time.time):
     merged_now = {}
     for pr in numbers:
         try:
-            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post)
+            review = claude_review.not_ci(cfg.review_mode)
+            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post, review=review)
             _ensure_files(gh, facts, repo, pr)
             claude_review.attach(gh.get, repo, facts, cfg.review_mode)
         except Exception:  # one PR must not stop the others; class names and messages stay out of the log
