@@ -204,7 +204,7 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
     def diff_files(self, setup, bash="/bin/bash", locale="C"):
         """Run the diff commands of the workflow in a new repository. setup makes 2 commits and sets $sha to the first.
         Returns (changes.diff, commits.txt), 1 character for each byte."""
-        block = re.search(r"(?ms)^          export LC_ALL=C.+>> \.claude-pr-review/commits\.txt$", self.text).group()
+        block = re.search(r"(?ms)^          (?:export LC_ALL=[^\n]+\n +)?options=\(.+>> \.claude-pr-review/commits\.txt$", self.text).group()
         script = """set -euo pipefail
         git() { command git -c user.name=a -c user.email=none -c commit.gpgsign=false "$@"; }
         git init -q .
@@ -269,6 +269,11 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^ real\.PNG +\| +Bin 0 -> 27 bytes$", log)), 2, log)
         self.assertRegex(log, r"(?m)^ merged\.png +\| +Bin 0 -> 7 bytes$")  # only the list for all commits has it
 
+    def test_the_list_of_names_that_may_be_left_out_is_exact(self):
+        """A type that a program runs, such as sh or svg, would hide a script again. A new type needs a decision."""
+        self.assertEqual(re.findall(r"(?m)^          for type in (.+); do$", self.text),
+                         ["png jpg jpeg gif webp ico bmp woff woff2 ttf otf pdf"])
+
     def test_the_diff_without_a_binary_image_has_only_the_changed_files(self):
         """Without -r, GNU xargs runs git with no path, which shows the whole tree. BSD xargs never does, hence the text check."""
         diff, _ = self.diff_files("""
@@ -289,14 +294,15 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
                  if subprocess.run([bash, "-c", probe], env={"LC_ALL": name}, capture_output=True, text=True).stdout == "1\n"]
         if not found:
             self.skipTest("needs the locale C.UTF-8 or en_US.UTF-8")
-        self.assertLess(self.text.index("          export LC_ALL=C "), self.text.index("          git diff "))
+        # Without LC_ALL=C, the last path (backslash, 0xC3, backslash, ".png") loses its new text. The others do not.
         diff, _ = self.diff_files(r"""
         old=$(printf 'OLD\0\n' | git hash-object -w --stdin); new=$(echo NOT-HIDDEN | git hash-object -w --stdin)
         add() { for path; do printf "100644 $blob\t$path\0"; done | git update-index -z --index-info; }  # APFS refuses such names
-        blob=$old; add b.sql b.png 'a\303.png' '\377\376\\t\303.png'; git commit -qm base; sha=$(git rev-parse HEAD)
-        blob=$new; add 'a\303' b.sql b.png 'a\303.png' '\377\376\\t\303.png'; git commit -qm change
+        blob=$old; add b.sql b.png 'a\303.png' '\377\376\\t\303.png' '\\\303\\.png'; git commit -qm base; sha=$(git rev-parse HEAD)
+        blob=$new; add 'a\303' b.sql b.png 'a\303.png' '\377\376\\t\303.png' '\\\303\\.png'; git commit -qm change
         """, bash, found[0])
-        self.assertEqual(len(re.findall(r"(?m)^\+NOT-HIDDEN$", diff)), 5, diff)
+        self.assertEqual(len(re.findall(r"(?m)^\+NOT-HIDDEN$", diff)), 6, diff)
+        self.assertLess(self.text.index("          export LC_ALL=C "), self.text.index("          git diff "))
 
     def test_the_review_rules_come_from_the_merge_base(self):
         self.assertIn('git show "$sha:REVIEW.md" > .claude-pr-review/REVIEW.md\n', self.text)
