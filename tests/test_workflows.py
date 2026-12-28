@@ -208,8 +208,10 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         self.assertNotIn("outputs.result", self.text)  # github-script overwrites its own output "result"
         steps = self.text[self.text.index("      - name: 'Result: "):self.text.index("      - name: Show a failed review")]
         self.assertEqual(steps, "".join(
-            "      - name: '%s'\n        if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.verdict == '%s' }}\n"
-            "        run: 'true'\n" % item for item in claude_review.RESULT_STEPS.items()) + "\n")
+            "      - name: '%s'\n        if: ${{ %ssteps.comment.outputs.verdict == '%s' }}\n"
+            "        run: 'true'\n" % (name, "" if verdict == claude_review.P1 else "steps.comment.outcome == 'success' && ", verdict)
+            for name, verdict in claude_review.RESULT_STEPS.items()) + "\n")
+        self.assertLess(self.text.index("core.setOutput('verdict'"), self.text.index("issues.createComment("))  # a failed comment keeps a P1
         self.assertIn("core.setOutput('verdict', of('P1').length ? 'p1' : findings.length ? 'no_p1' : 'none');", self.text)
 
 

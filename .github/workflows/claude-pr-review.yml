@@ -173,6 +173,9 @@ jobs:
             const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
             const of = (level) => findings.filter((f) => f.severity === level);
             const levels = ['P1', 'P2', 'P3'];
+            // Before the comment: a P1 must reach the gate also when the comment fails.
+            // Not "result": the action sets that output itself, to the return value of this script.
+            core.setOutput('verdict', of('P1').length ? 'p1' : findings.length ? 'no_p1' : 'none');
             const body = [
               '<!-- claude-pr-review-trial -->',
               `## Claude 審查（試跑）：${levels.map((l) => `${l} ${of(l).length}`).join('／')}`,
@@ -188,10 +191,9 @@ jobs:
               .slice(0, 65000);
             const { data } = await github.rest.issues.createComment({ owner, repo, issue_number: context.issue.number, body });
             core.info(data.html_url);
-            // Not "result": the action sets that output itself, to the return value of this script.
-            core.setOutput('verdict', of('P1').length ? 'p1' : findings.length ? 'no_p1' : 'none');
 
-      # The merge gate reads which of these 3 steps succeeded. No review: none of them runs.
+      # The merge gate reads which of these 3 steps succeeded. No review: none of them runs. A review whose
+      # comment failed counts only when it found a P1: nobody can read the other findings.
       - name: 'Result: reviewed, no findings'
         if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.verdict == 'none' }}
         run: 'true'
@@ -199,7 +201,7 @@ jobs:
         if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.verdict == 'no_p1' }}
         run: 'true'
       - name: 'Result: reviewed, P1 found'
-        if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.verdict == 'p1' }}
+        if: ${{ steps.comment.outputs.verdict == 'p1' }}
         run: 'true'
 
       - name: Show a failed review as a warning
