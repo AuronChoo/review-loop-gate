@@ -253,8 +253,9 @@ def _any_findings(f, mode, marker, codex_why):
     """block_on any: the reviews that count must have no unresolved finding of any priority."""
     out = []
     flag = marker.get("has_unresolved_findings") if marker is not None else None
-    # either: a head that Codex did not finish may land on the Claude review; a known open finding still blocks.
-    silent = mode == claude_review.EITHER and codex_why is not None and flag is not True
+    # either: a head that Codex did not finish may land on the Claude review. A known open finding still
+    # blocks, and so do several markers: any of them may have one.
+    silent = mode == claude_review.EITHER and codex_why not in (None, "ambiguous_marker") and flag is not True
     if mode != claude_review.CLAUDE and flag is not False and not silent:
         out.append("unresolved_findings")
     if mode != claude_review.CODEX and claude_review.claude_facts(f)["findings"] not in (None, claude_review.NONE):

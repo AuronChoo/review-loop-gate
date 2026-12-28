@@ -508,7 +508,10 @@ def _mode_candidates(f, now, cfg):
     only_claude = mode == claude_review.CLAUDE
     if only_claude:
         g["p1_open"] = 0
-    alone = why is None and not _head_review(f)[4] and claude_review.waited(f, now, cfg.either_wait_minutes)
+    # Like the auto-merge job: only a completed marker on the head counts for Codex, not a review receipt alone.
+    _marker, on_head, status, _in_progress, _done = _head_review(f)
+    codex_done = on_head and status == "completed"
+    alone = why is None and not codex_done and claude_review.waited(f, now, cfg.either_wait_minutes)
     if only_claude or (mode == claude_review.EITHER and alone):
         done = {"commit_sha": f["head_sha"], "status": "completed", "has_unresolved_findings": False}
         g.update(marker=done if why is None else None, marker_updated_at=claude["at"], reviewed_now=[])

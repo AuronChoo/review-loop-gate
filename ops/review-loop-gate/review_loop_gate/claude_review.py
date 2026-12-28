@@ -6,7 +6,7 @@ so any workflow of the repository could forge them. A run and its steps come fro
 run's own workflow file decides which result step succeeds.
 
 A run counts for a PR when GitHub says: this workflow path, event pull_request, head repository = this
-repository, head branch = the PR's, created after the PR. A PR that changes a file below .github/workflows/
+repository, head branch = the PR's, run title = RUN_TITLE with the PR's number, created after the PR. A PR that changes a file below .github/workflows/
 or .github/actions/ can rewrite its own review, so its result never counts as a review (untrusted), but a
 P1 in it still blocks.
 
@@ -28,6 +28,7 @@ MAX_WAIT_MINUTES = 1440
 WORKFLOW_FILE = "claude-pr-review.yml"
 WORKFLOW_PATH = ".github/workflows/" + WORKFLOW_FILE
 JOB_NAME = "claude-pr-review"
+RUN_TITLE = "Claude PR Review #%d"  # run-name of the workflow: 2 PRs can share a branch, and so a head
 NONE, NO_P1, P1 = "none", "no_p1", "p1"
 # The contract with the workflow: a finished review ends with exactly one of these steps successful.
 RESULT_STEPS = {
@@ -103,7 +104,7 @@ def _job_verdict(job):
     return hits[0], at
 
 
-def _pr_runs(api_get, repo, branch, created_at):
+def _pr_runs(api_get, repo, pr, branch, created_at):
     path = "/repos/%s/actions/workflows/%s/runs?event=pull_request&branch=%s" % (repo, WORKFLOW_FILE, quote(branch, safe=""))
     try:
         items = paged(api_get, path, key="workflow_runs")
@@ -120,6 +121,7 @@ def _pr_runs(api_get, repo, branch, created_at):
             run.get("path") != WORKFLOW_PATH
             or run.get("event") != "pull_request"
             or run.get("head_branch") != branch
+            or run.get("display_title") != RUN_TITLE % pr
             or not isinstance(head_repo, str)
             or head_repo.casefold() != repo.casefold()
         ):
@@ -148,14 +150,14 @@ def gather(api_get, repo, facts):
     re-run does not hide the P1 of the attempt before it. commits: each commit with a result (rounds).
     since: when the newest run for the live head was created. at: when the deciding result was completed.
     """
-    head, branch, created = facts.get("head_sha"), facts.get("head_ref"), facts.get("created_at")
+    pr, head, branch, created = facts.get("pr"), facts.get("head_sha"), facts.get("head_ref"), facts.get("created_at")
     if not (isinstance(head, str) and FULL_SHA_RE.match(head.lower()) and isinstance(branch, str) and branch):
         return _facts(UNKNOWN)
-    if not isinstance(created, int) or not isinstance(facts.get("files"), list):
+    if not isinstance(pr, int) or not isinstance(created, int) or not isinstance(facts.get("files"), list):
         return _facts(UNKNOWN)
     head = head.lower()
     try:
-        runs = _pr_runs(api_get, repo, branch, created)
+        runs = _pr_runs(api_get, repo, pr, branch, created)
         results = []
         for run in runs:
             if run["skipped"]:  # draft, fork or bot PR at that time: the job never ran

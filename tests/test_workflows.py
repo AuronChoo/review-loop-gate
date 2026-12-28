@@ -204,11 +204,13 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
     def test_the_result_steps_are_the_ones_the_gate_reads(self):
         self.assertEqual(pathlib.PurePosixPath(claude_review.WORKFLOW_PATH).name, "claude-pr-review.yml")
         self.assertIn("  %s:\n    name: %s\n" % (claude_review.JOB_NAME, claude_review.JOB_NAME), self.text)
+        self.assertIn("\nrun-name: '%s'" % claude_review.RUN_TITLE.replace("%d", "${{ github.event.pull_request.number }}"), self.text)
+        self.assertNotIn("outputs.result", self.text)  # github-script overwrites its own output "result"
         steps = self.text[self.text.index("      - name: 'Result: "):self.text.index("      - name: Show a failed review")]
         self.assertEqual(steps, "".join(
-            "      - name: '%s'\n        if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.result == '%s' }}\n"
+            "      - name: '%s'\n        if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.verdict == '%s' }}\n"
             "        run: 'true'\n" % item for item in claude_review.RESULT_STEPS.items()) + "\n")
-        self.assertIn("core.setOutput('result', of('P1').length ? 'p1' : findings.length ? 'no_p1' : 'none');", self.text)
+        self.assertIn("core.setOutput('verdict', of('P1').length ? 'p1' : findings.length ? 'no_p1' : 'none');", self.text)
 
 
 if __name__ == "__main__":

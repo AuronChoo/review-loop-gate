@@ -1,12 +1,13 @@
 # Trial: Claude reviews each head of a PR of this repository and posts 1 comment for it, next to the Codex review.
 # To stop the trial, delete this file. It is not a reusable workflow: callers do not use it.
 # The merge gate can use the result (input review_mode, README "审查模式"). It reads the file name, the job name
-# and the names of the 3 "Result:" steps, so do not rename them. It never reads the comment.
+# the run-name and the names of the 3 "Result:" steps, so do not change them. It never reads the comment.
 # It runs `claude -p` itself, not claude-code-action: the monthly API credits do not cover runs that the
 # action starts. Auth is Workload Identity Federation: the 4 ANTHROPIC_* ids are identifiers, not secrets.
 # This repository is public. A fork PR never runs the job, the job reads no secret, and it runs only on a
 # GitHub-hosted runner. While the variable CLAUDE_REVIEW_FEDERATION_RULE_ID is empty, the review is skipped.
 name: Claude PR Review
+run-name: 'Claude PR Review #${{ github.event.pull_request.number }}'  # the gate reads the PR number here
 
 on:
   pull_request:
@@ -180,24 +181,25 @@ jobs:
               '',
               ...levels.flatMap(of).map((f) => `- **${f.severity}** \`${f.file}:${f.line}\` ${f.title}\n\n  ${f.detail.replace(/\n/g, '\n  ')}\n`),
               '',
-              `head \`${process.env.HEAD_SHA}\`，model \`${process.env.CLAUDE_REVIEW_MODEL}\`，[run](${runUrl})。只供對照，不是合併條件。`,
+              `head \`${process.env.HEAD_SHA}\`，model \`${process.env.CLAUDE_REVIEW_MODEL}\`，[run](${runUrl})。是否為合併條件，由呼叫方的 review_mode 決定。`,
             ].join('\n')
               // No mention: it would notify a person, or start a bot such as Codex.
               .replace(/@(?=[A-Za-z0-9])/g, '@\u200b')
               .slice(0, 65000);
             const { data } = await github.rest.issues.createComment({ owner, repo, issue_number: context.issue.number, body });
             core.info(data.html_url);
-            core.setOutput('result', of('P1').length ? 'p1' : findings.length ? 'no_p1' : 'none');
+            // Not "result": the action sets that output itself, to the return value of this script.
+            core.setOutput('verdict', of('P1').length ? 'p1' : findings.length ? 'no_p1' : 'none');
 
       # The merge gate reads which of these 3 steps succeeded. No review: none of them runs.
       - name: 'Result: reviewed, no findings'
-        if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.result == 'none' }}
+        if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.verdict == 'none' }}
         run: 'true'
       - name: 'Result: reviewed, no P1'
-        if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.result == 'no_p1' }}
+        if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.verdict == 'no_p1' }}
         run: 'true'
       - name: 'Result: reviewed, P1 found'
-        if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.result == 'p1' }}
+        if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.verdict == 'p1' }}
         run: 'true'
 
       - name: Show a failed review as a warning

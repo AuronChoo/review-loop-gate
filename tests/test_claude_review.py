@@ -199,6 +199,8 @@ class Either(unittest.TestCase):
         self.assertEqual(reasons(f, "either", block_on="any"), ["unresolved_findings"])
         self.assertEqual(reasons(f, "claude", block_on="any"), [])
         self.assertEqual(reasons(pr("done", "failed"), "either", block_on="any"), [])
+        for c in (codex(sha=OLD, unresolved=True), codex(unresolved=True) * 2):  # a stale marker, two markers
+            self.assertIn("unresolved_findings", reasons(pr("absent", pushed=LONG_AGO, comments=c), "either", block_on="any"))
 
 
 class Rounds(unittest.TestCase):
@@ -220,7 +222,7 @@ class Rounds(unittest.TestCase):
 
 
 def run(rid=1, sha=HEAD, at=PUSHED, status="completed", conclusion="success", **kw):
-    r = {"id": rid, "path": cr.WORKFLOW_PATH, "event": "pull_request", "head_branch": "feature", "head_sha": sha,
+    r = {"id": rid, "path": cr.WORKFLOW_PATH, "event": "pull_request", "head_branch": "feature", "head_sha": sha, "display_title": "Claude PR Review #1",
          "status": status, "conclusion": conclusion, "run_attempt": 1, "created_at": iso(at),
          "head_repository": {"full_name": REPO}}
     r.update(kw)
@@ -250,7 +252,7 @@ class Gather(unittest.TestCase):
                 raise got
             return {"jobs": got}
 
-        f = dict(head_sha=HEAD, head_ref="feature", created_at=NOW - 9 * H, files=["src/a.py"], previous_files=[])
+        f = dict(pr=1, head_sha=HEAD, head_ref="feature", created_at=NOW - 9 * H, files=["src/a.py"], previous_files=[])
         f.update(kw)
         return cr.gather(api_get, REPO, f)
 
@@ -281,6 +283,12 @@ class Gather(unittest.TestCase):
         # the old head's result may even end later: the live head decides
         self.assertEqual(self.state(both, {1: [job(cr.P1, at=NOW)], 2: [job(at=NOW - H)]}), (cr.REVIEWED, cr.NONE, False))
 
+    def test_another_pr_of_the_same_branch_and_head_does_not_hide_a_p1(self):
+        runs = [run(2, display_title="Claude PR Review #2"), run(1)]
+        jobs = {1: [job(cr.P1, at=NOW - H)], 2: [job()]}
+        self.assertEqual(self.state(runs, jobs), (cr.REVIEWED, cr.P1, True))
+        self.assertEqual(self.state(runs, jobs, pr=2), (cr.REVIEWED, cr.NONE, False))
+
     def test_a_short_or_similar_sha_is_not_the_live_head(self):
         self.assertEqual(self.state([run(sha=HEAD[:-1] + "0")], {1: [job()]})[0], cr.MISSING)
         self.assertEqual(self.state([run(sha=HEAD[:12])], {1: [job()]})[0], cr.UNKNOWN)
@@ -294,7 +302,7 @@ class Gather(unittest.TestCase):
 
     def test_forged_runs_and_jobs_do_not_count(self):
         for kw in ({"path": ".github/workflows/other.yml"}, {"event": "workflow_dispatch"}, {"event": "push"},
-                   {"head_branch": "other"}, {"head_repository": {"full_name": "mallory/widgets"}}, {"head_repository": None},
+                   {"head_branch": "other"}, {"display_title": "Claude PR Review #12"}, {"display_title": "Change"}, {"head_repository": {"full_name": "mallory/widgets"}}, {"head_repository": None},
                    {"at": NOW - 10 * H}):
             self.assertEqual(self.state([run(**kw)], {1: [job()]})[0], cr.MISSING, kw)
         for kw in ({"name": "other"}, {"conclusion": "failure"}, {"status": "in_progress"}):
@@ -440,6 +448,11 @@ class SweepModes(unittest.TestCase):
         f = self.f(codex_done=False)
         del f["reviewed_now"]
         self.assertEqual(self.types(f, "both"), ["codex_request", "codex_unresponsive"])
+
+    def test_a_codex_receipt_without_a_marker_does_not_stop_the_claude_fallback(self):
+        f = self.f(marker=None, marker_updated_at=None)  # reviewed_now still has the head
+        self.assertEqual(self.types(f, "either"), ["ready_unmerged"])
+        self.assertEqual(self.types(f, "codex"), [])
 
     def test_claude_p1(self):
         f = self.f(claude(findings=cr.P1, at=NOW - 5 * H, commits=[tsw.HEAD]))
