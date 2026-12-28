@@ -2,7 +2,9 @@
 
 import pathlib
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -196,6 +198,33 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         self.assertIn('--restricted --permission-mode dontAsk --tools "Read,Grep,Glob" \\\n', self.text)
         self.assertNotIn("allowedTools", self.text)
         self.assertIn("env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL", self.text)
+
+    def test_a_pr_cannot_hide_its_diff_with_gitattributes_or_gitmodules(self):
+        """Run the git commands of the workflow on a repository whose head tries to hide its change."""
+        commands = re.findall(r"(?m)^          (git (?:diff|log) .+)$", self.text)
+        self.assertEqual(len(commands), 2, commands)
+        script = """set -euo pipefail
+        git() { command git -c user.name=a -c user.email=none -c commit.gpgsign=false "$@"; }
+        git init -q .; echo one > f.txt; git add f.txt
+        git update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,mod
+        git commit -qm base; sha=$(git rev-parse HEAD)
+        echo '* -diff' > .gitattributes; echo HIDDEN-CHANGE >> f.txt
+        printf '[submodule "mod"]\\n\\tpath = mod\\n\\turl = ./x\\n\\tignore = all\\n' > .gitmodules
+        git add .gitattributes .gitmodules f.txt
+        git update-index --cacheinfo 160000,2222222222222222222222222222222222222222,mod
+        git commit -qm change; mkdir .claude-pr-review
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HOME": tmp, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}
+            work = pathlib.Path(tmp) / "repo"
+            work.mkdir()
+            subprocess.run(["/bin/bash", "-c", script + "\n".join(commands)], cwd=work, env=env, check=True, capture_output=True)
+            diff = read(work / ".claude-pr-review" / "changes.diff")
+            log = read(work / ".claude-pr-review" / "commits.txt")
+        self.assertIn("+HIDDEN-CHANGE", diff)
+        self.assertIn("+Subproject commit " + "2" * 40, diff)
+        self.assertNotIn("Binary files", diff)
+        self.assertRegex(log, r"(?m)^ mod +\|")
 
     def test_the_review_rules_come_from_the_merge_base(self):
         self.assertIn('git show "$sha:REVIEW.md" > .claude-pr-review/REVIEW.md\n', self.text)

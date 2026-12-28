@@ -65,8 +65,10 @@ jobs:
           # and write files (--output). This step runs the 2 fixed git commands instead.
           rm -rf .claude-pr-review  # the PR could contain this path, for example as a symlink
           mkdir .claude-pr-review
-          git diff --no-ext-diff --no-textconv "$sha" HEAD > .claude-pr-review/changes.diff
-          git log --no-ext-diff --no-textconv --stat "$sha..HEAD" > .claude-pr-review/commits.txt
+          # The PR controls .gitattributes ("* -diff" turns a text diff into "Binary files differ") and .gitmodules
+          # ("ignore = all" leaves out a submodule change). --text and --ignore-submodules=none overrule both.
+          git diff --no-ext-diff --no-textconv --text --ignore-submodules=none "$sha" HEAD > .claude-pr-review/changes.diff
+          git log --no-ext-diff --no-textconv --text --ignore-submodules=none --stat "$sha..HEAD" > .claude-pr-review/commits.txt
           # The rules come from the base: a PR must not relax the rules of its own review.
           git show "$sha:REVIEW.md" > .claude-pr-review/REVIEW.md
           wc -c .claude-pr-review/*
