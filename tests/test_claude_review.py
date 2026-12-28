@@ -330,6 +330,15 @@ class Gather(unittest.TestCase):
         self.assertEqual(self.state(older, jobs), (cr.REVIEWED, cr.NONE, False))
         self.assertEqual(self.state([run()], {1: [job()]}, **kw), (cr.REVIEWED, cr.NONE, False))
 
+    def test_a_clean_result_of_an_earlier_head_does_not_clear_a_p1(self):
+        # the middle head could have rewritten the workflow, also when the PR does not change it any more
+        runs = [run(2, sha="1" * 40), run(1, sha=OLD)]
+        jobs = {1: [job(cr.P1, at=NOW - H)], 2: [job()], 3: [job(None)]}
+        self.assertEqual(self.state(runs, jobs), (cr.MISSING, None, True))
+        self.assertEqual(self.state([run(3)] + runs, jobs), (cr.FAILED, None, True))
+        jobs[3] = [job()]
+        self.assertEqual(self.state([run(3)] + runs, jobs), (cr.REVIEWED, cr.NONE, False))
+
     def test_unreadable_or_odd_payloads_are_unknown(self):
         two = job()
         two["steps"] = [{"name": n, "conclusion": "success"} for n in cr.RESULT_STEPS]
@@ -463,6 +472,20 @@ class SweepModes(unittest.TestCase):
         f = self.f(marker=None, marker_updated_at=None)  # reviewed_now still has the head
         self.assertEqual(self.types(f, "either"), ["ready_unmerged"])
         self.assertEqual(self.types(f, "codex"), [])
+
+    def test_the_claude_review_of_the_live_head_does_not_use_up_the_round_of_codex(self):
+        f = self.f(codex_done=False, tier=0)  # cap 1
+        self.assertEqual(self.types(f, "both"), ["codex_request", "codex_unresponsive"])
+        f.update(head_pushed_at=NOW - 50 * M, claude=claude(commits=[tsw.HEAD], since=NOW - 50 * M))
+        self.assertEqual(self.types(f, "either"), ["codex_request", "codex_unresponsive"])
+        f["claude"]["commits"] = [tsw.OLD, tsw.HEAD]  # a real second round
+        self.assertEqual(self.types(f, "both"), ["round_cap_new_head"])
+
+    def test_a_dependabot_pr_keeps_the_codex_rounds(self):
+        f = self.f(author=tam.BOT)
+        del f["claude"]
+        for mode in cr.MODES:
+            self.assertEqual(sweep.build_event(f, "ready_unmerged", "ready_unmerged", 0, 1, tsw.cfg(review_mode=mode), tsw.REPO)["rounds"], 1, mode)
 
     def test_claude_p1(self):
         f = self.f(claude(findings=cr.P1, at=NOW - 5 * H, since=NOW - 6 * H, commits=[tsw.HEAD]))

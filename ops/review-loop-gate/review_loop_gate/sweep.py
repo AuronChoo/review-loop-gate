@@ -504,17 +504,22 @@ def _mode_candidates(f, now, cfg):
     g = dict(f)
     if g.get("reviewed_now") is None:  # "Codex finished the head" must not come from the Claude commits below
         g["reviewed_now"] = list(f.get("reviewed") or [])
-    g["reviewed"], g["reviewed_complete"] = claude_review.rounds(f, mode)
+    total, g["reviewed_complete"] = claude_review.rounds(f, mode)
     only_claude = mode == claude_review.CLAUDE
     if only_claude:
         g["p1_open"] = 0
     # Like the auto-merge job: only a completed marker on the head counts for Codex, not a review receipt alone.
     _marker, on_head, status, _in_progress, _done = _head_review(f)
     codex_done = on_head and status == "completed"
-    alone = why is None and not codex_done and claude_review.waited(f, now, cfg.either_wait_minutes)
-    if only_claude or (mode == claude_review.EITHER and alone):
+    alone = mode == claude_review.EITHER and why is None and not codex_done and claude_review.waited(f, now, cfg.either_wait_minutes)
+    if only_claude or alone:
         done = {"commit_sha": f["head_sha"], "status": "completed", "has_unresolved_findings": False}
         g.update(marker=done if why is None else None, marker_updated_at=claude["at"], reviewed_now=[])
+    # While a review of the live head is still missing, that review is part of this head's round. So the other
+    # side's review of the head must not use up the cap (round_cap_new_head) and stop the request for it.
+    finished = why is None and (only_claude or alone)
+    own = [] if only_claude else f.get("reviewed") or []
+    g["reviewed"] = [c for c in total if finished or c in own or not sha_eq(c, f["head_sha"])]
     out = _review_candidates(g, now, cfg)
     if only_claude:
         out = [c for c in out if c[0] not in _ASK_CODEX]
@@ -528,7 +533,7 @@ def _mode_candidates(f, now, cfg):
             return out  # the P1 may be of an earlier head, and this review may clear it
         times = (claude["at"], f.get("head_pushed_at"), claude["since"])
         age = _age(now, max([x for x in times if isinstance(x, (int, float))], default=None))
-        capped = rounds_of(g["reviewed"]) >= ROUND_CAPS[f["tier"]]
+        capped = rounds_of(total) >= ROUND_CAPS[f["tier"]]
         if capped and not any(c[0] in ROUND_CAP_TYPES for c in out):
             out.append(("round_cap_p1", age))
         elif not capped and age is not None and age >= cfg.t["findings_hours"] * 3600:

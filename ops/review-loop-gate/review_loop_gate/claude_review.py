@@ -145,9 +145,9 @@ def gather(api_get, repo, facts):
 
     status, for the live head: reviewed (its newest result), in_progress (a run has not ended), failed (runs
     ended, none has a result), missing (no run), unknown (unreadable or odd payload: fail closed).
-    p1: the newest result on the live head decides; without one, the newest result on an earlier head
-    does, so a P1 stays open until Claude reviews a later head. When the PR is untrusted, no result clears a
-    P1: the newest P1 of any head decides, until the PR no longer changes a workflow. Every attempt of a run is read, so a failed
+    p1: only a trusted result on the live head clears a P1: there the newest result decides. Else any P1 of
+    any head stays open. A clean result of an earlier head is no proof: that head may have changed the
+    workflow, also when the PR no longer does. Every attempt of a run is read, so a failed
     re-run does not hide the P1 of the attempt before it. commits: each commit with a result (rounds).
     since: when the newest run for the live head was created. at: when the deciding result was completed.
     """
@@ -173,9 +173,9 @@ def gather(api_get, repo, facts):
         return _facts(UNKNOWN)
     results.sort()
     on_head = [r for r in results if r[2] == head]
-    deciding = (on_head or results or [None])[-1]
     untrusted = _untrusted(facts)
-    if untrusted:
+    deciding = (on_head or [None])[-1]
+    if deciding is None or untrusted:
         deciding = ([r for r in results if r[3] == P1] or [deciding])[-1]
     live = [r for r in runs if r["sha"] == head]
     if any(not r["done"] for r in live):
@@ -261,7 +261,7 @@ def review_reasons(facts, mode, codex_why, now, wait_minutes):
 def rounds(facts, mode):
     """(reviewed commits that count for the round cap, whether that list is complete)."""
     codex, complete = list(facts.get("reviewed") or []), facts.get("reviewed_complete") is True
-    if mode == CODEX:
+    if mode == CODEX or is_dependabot(facts.get("author")):  # a Dependabot PR always stays with Codex
         return codex, complete
     claude = claude_facts(facts)
     known = claude["status"] != UNKNOWN
