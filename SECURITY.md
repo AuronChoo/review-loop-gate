@@ -41,6 +41,7 @@
   - PR 内容可能误导 Claude，使它不报告 P1（prompt injection）。代码注释、文档与 commit message 都来自 PR，都能对 Claude 下提示。`claude` 只靠这一次审查合并；`either` 在 Codex 于 `either_wait_minutes`（默认 60 分钟）内没有审查时也是。`both` 仍需 Codex。L3、CI 与标签的条件不变。
   - 有 repo 写权限的人可以绕过：例如用同一分支对另一个含恶意 workflow 的 base 开 PR，或删除有 P1 的运行记录。
   - 改了 PR 的 base 之后，同一 head 先前的审查仍然算。Codex 的审查也是这样。
+  - 前 8000 字节里有 NUL 的文件，在给 Claude 的 diff 里只有一行 `Binary files … differ`（大小在 `commits.txt`）。脚本里放一个 NUL 也会这样，而 shell 仍可能执行它。prompt 要求 Claude 直接读这种文件，但这靠模型遵守，不是强制。`.gitattributes` 不能造成这个效果。
   - workflow 的来源只按 PR 当前的改动文件判断。堆叠 PR（base 是另一个 PR 的分支）的审查 workflow 可能来自那个 base，而不在本 PR 的改动文件里。base 改回默认分支后，同一 head 在旧 base 上得到的结果仍然算。
   - `REVIEW.md` 从 merge base 读，而作者能选分叉点。从较旧的 commit 分叉，就会用较旧的规则审查。
   - 对同一个 head 重跑审查，或关闭再重开 PR，得到「没有 P1」就会清除先前的 P1，不需要改代码。这是设计：误报要能这样清除。但模型每次结果可能不同，反复重跑也可能清除真的 P1。

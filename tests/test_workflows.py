@@ -201,9 +201,9 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         self.assertIn("env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL", self.text)
 
     def test_a_pr_cannot_hide_its_diff_with_gitattributes_or_gitmodules(self):
-        """Run the git commands of the workflow on a repository whose head tries to hide its change."""
-        commands = re.findall(r"(?m)^          (git (?:diff|log) .+)$", self.text)
-        self.assertEqual(len(commands), 2, commands)
+        """Run the git commands of the workflow on a repository whose head tries to hide its change, and adds binary files."""
+        commands = re.findall(r"(?m)^          (no_attributes=.+|git .*(?:diff|log) --no-ext-diff .+)$", self.text)
+        self.assertEqual(len(commands), 3, commands)
         script = """set -euo pipefail
         git() { command git -c user.name=a -c user.email=none -c commit.gpgsign=false "$@"; }
         git init -q .; echo one > f.txt; git add f.txt
@@ -211,7 +211,10 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         git commit -qm base; sha=$(git rev-parse HEAD)
         echo '* -diff' > .gitattributes; echo HIDDEN-CHANGE >> f.txt
         printf '[submodule "mod"]\\n\\tpath = mod\\n\\turl = ./x\\n\\tignore = all\\n' > .gitmodules
-        git add .gitattributes .gitmodules f.txt
+        echo TEXT-IN-PNG > text.png; mkdir sub; echo '*.md binary' > sub/.gitattributes; echo NESTED-CHANGE > sub/a.md
+        printf '\\211PNG\\r\\n\\032\\n\\0\\0\\0\\rIHDR\\nRAW-BYTES\\n' > real.png
+        printf '# \\0\\necho x\\n' > nul.py
+        git add .gitattributes .gitmodules f.txt text.png real.png nul.py sub
         git update-index --cacheinfo 160000,2222222222222222222222222222222222222222,mod
         git commit -qm change; mkdir .claude-pr-review
         """
@@ -224,7 +227,13 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
             log = read(work / ".claude-pr-review" / "commits.txt")
         self.assertIn("+HIDDEN-CHANGE", diff)
         self.assertIn("+Subproject commit " + "2" * 40, diff)
-        self.assertNotIn("Binary files", diff)
+        self.assertIn("+TEXT-IN-PNG", diff)  # the content decides, not the extension
+        self.assertIn("+NESTED-CHANGE", diff)
+        self.assertNotIn("RAW-BYTES", diff)  # a real binary file: its path here, its size in the log
+        self.assertEqual(re.findall(r"(?m)^Binary files .+$", diff),
+                         ["Binary files /dev/null and b/%s differ" % name for name in ("nul.py", "real.png")])
+        self.assertRegex(log, r"(?m)^ real\.png +\| +Bin 0 -> 27 bytes$")
+        self.assertIn("a NUL byte can hide a text change from the diff", self.text)  # so the prompt sends Claude to the file
         self.assertRegex(log, r"(?m)^ mod +\|")
 
     def test_the_review_rules_come_from_the_merge_base(self):
