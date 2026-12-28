@@ -334,7 +334,7 @@ Claude 的 check 只能挡住合并，不能代替 CI：在 `either`／`both`／
 Claude 的结果从哪里读：
 
 - 只读 GitHub Actions 的运行记录：调用方 `.github/workflows/claude-pr-review.yml` 的 `pull_request` 运行，名为 `claude-pr-review` 的 job，以及 job 里哪一个结果步骤成功。留言与 check 都不读，因为调用方的任何 workflow 都能用 `github-actions[bot]` 写它们。
-- 三个结果步骤，名称必须完全相同，审完时恰好一个成功：`Result: reviewed, no findings`、`Result: reviewed, no P1`、`Result: reviewed, P1 found`。没有审完时一个都不能成功。审查找到 P1 但留言失败时，`P1 found` 仍要成功，否则 `either` 会漏掉这个 P1。写法见本 repo 的 `claude-pr-review.yml`。
+- 三个结果步骤，名称必须完全相同，审完时恰好一个成功：`Result: reviewed, no findings`、`Result: reviewed, no P1`、`Result: reviewed, P1 found`。没有审完时一个都不能成功。job 之后变成 `cancelled` 或 `failure` 时，已成功的 `P1 found` 仍然算，另外两个不算。审查找到 P1 但留言失败时，`P1 found` 仍要成功，否则 `either` 会漏掉这个 P1。写法见本 repo 的 `claude-pr-review.yml`。
 - 运行必须属于这个 PR：同一 repo 的分支、分支名相同、运行标题（`run-name`）是 `Claude PR Review #<PR 编号>`、在 PR 创建之后，而且 `head_sha` 等于当前 head 的完整 SHA。旧 head 的审查不算审完。
 - 当前 head 有多个结果时，以最新的为准。所以误报的 P1 可以重跑审查来更新。重跑失败时，先前的 P1 仍然算。
 - 只有对当前 head 的审查能清除 P1。当前 head 还没有结果时，任何旧 head 报过的 P1 都仍然挡住合并，即使中间某个 head 的审查没有 P1。

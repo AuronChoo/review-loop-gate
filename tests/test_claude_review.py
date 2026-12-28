@@ -275,6 +275,16 @@ class Gather(unittest.TestCase):
         self.assertEqual(self.state([run(conclusion="cancelled")], {1: [job(conclusion="cancelled")]}), (cr.FAILED, None, False))
         self.assertEqual(self.state([run(status="queued", conclusion=None)], {1: []}), (cr.IN_PROGRESS, None, False))
 
+    def test_a_p1_counts_whatever_happens_to_the_job_after_it(self):
+        for conclusion in ("cancelled", "failure", "timed_out", None):
+            kw = {"conclusion": conclusion}
+            self.assertEqual(self.state([run(**kw)], {1: [job(cr.P1, **kw)]}), (cr.REVIEWED, cr.P1, True), conclusion)
+            for result in (cr.NONE, cr.NO_P1):  # a result that would allow a merge needs a successful job
+                self.assertEqual(self.state([run(**kw)], {1: [job(result, **kw)]}), (cr.FAILED, None, False), conclusion)
+        # an earlier attempt of the live head, and an earlier head
+        self.assertTrue(self.state([run(run_attempt=2)], {1: [job(cr.P1, conclusion="cancelled"), job(None)]})[2])
+        self.assertTrue(self.state([run(sha=OLD)], {1: [job(cr.P1, conclusion="cancelled")]})[2])
+
     def test_a_skipped_run_is_no_review_and_costs_no_call(self):
         self.assertEqual(self.state([run(conclusion="skipped")]), (cr.MISSING, None, False))
         self.assertEqual(len(self.calls), 1)

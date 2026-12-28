@@ -6,9 +6,9 @@ so any workflow of the repository could forge them. A run and its steps come fro
 run's own workflow file decides which result step succeeds.
 
 A run counts for a PR when GitHub says: this workflow path, event pull_request, head repository = this
-repository, head branch = the PR's, run title = RUN_TITLE with the PR's number, created after the PR. A PR that changes a path of
-SELF_REVIEW_* can steer its own review, so its result never counts as a review (untrusted), but a P1 in it
-still blocks.
+repository, head branch = the PR's, run title = RUN_TITLE with the PR's number, created after the PR. A PR
+that changes a path of SELF_REVIEW_* can steer its own review, so its result never counts as a review
+(untrusted), but a P1 in it still blocks.
 
 gather() reads, everything else is pure. With review_mode "codex" (the default) nothing here is called.
 """
@@ -93,14 +93,18 @@ def _facts(status, **kw):
 
 
 def _job_verdict(job):
-    """(findings, completed at) of one attempt of the review job, or None when it reviewed nothing."""
-    if job.get("name") != JOB_NAME or job.get("status") != "completed" or job.get("conclusion") != "success":
+    """(findings, completed at) of one attempt of the review job, or None when it reviewed nothing.
+
+    A P1 counts whatever the job's conclusion is: a job can be cancelled or fail after its P1 step. A result
+    without a P1 needs a successful job.
+    """
+    if job.get("name") != JOB_NAME or job.get("status") != "completed":
         return None
     steps = job.get("steps")
     if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
         raise ApiError("unexpected job steps")
     hits = [RESULT_STEPS[s["name"]] for s in steps if s.get("name") in RESULT_STEPS and s.get("conclusion") == "success"]
-    if not hits:
+    if not hits or (job.get("conclusion") != "success" and P1 not in hits):
         return None
     at = _epoch(job.get("completed_at"))
     if len(hits) != 1 or at is None:
