@@ -35,6 +35,7 @@
 - 自动合并的 `contents: write`、`pull-requests: write`、`issues: write` 让 job 能合并 PR、改标签、建标签、留言，以及在合并后关闭 PR 关联的 issue（只关 GitHub 的 `closingIssuesReferences` 列出的、同一 repo 的 open issue；能在 PR 里写关闭关键字并让 PR 合并的人本来就能让 GitHub 关这些 issue）；只在调用方 repo 内，且没有 secret。路径规则是启发式的：没有列出的高风险目录需要调用方在 `l3_paths` 里加上，否则按一般 PR 处理。
 - `actions: read` 让 job 能读调用方 repo 的 workflow 列表与运行记录（只读）。
 - 残留分支清理（可选 job）的 `contents: write` 让 job 能删除分支；只在调用方 repo 内，且没有 secret。只删已合并 PR 的 head 分支，且分支仍指向合并时的 head（原子 `updateRefs`，`beforeOid` 校验），所以合并后再 push 的提交不会丢。故意保留已合并分支的 repo 不要启用，或给这些分支开启 branch protection。
+- 本 repo 自用的 `claude-pr-review.yml` 会检出 PR head，但不执行其中的代码：Claude 只有 `Read`、`Grep`、`Glob`，且限制在 checkout 内。fork PR 不跑；job 不读任何 secret，用 GitHub 的 OIDC 身份换短期 token；写权限只有 `pull-requests: write`（留言）与 `id-token: write`。能向本 repo 推分支的人可以在 PR 里改这个 workflow，所以这项限制防不住有写权限的人。PR 内容可能影响审查意见，所以该意见不是合并条件。
 
 ## 报告问题
 

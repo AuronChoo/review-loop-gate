@@ -14,6 +14,8 @@ TEXT_SUFFIXES = {".py", ".yml", ".yaml", ".md", ".txt"}
 ALLOWED_HOSTS = frozenset({
     "github.com", "api.github.com",       # the public service that the gate reads
     "chatgpt.com",                        # a link in the text of a Codex review comment, copied into a fixture
+    "api.anthropic.com",                  # the token audience in claude-pr-review.yml
+    "registry.npmjs.org",                 # the source of the pinned Claude Code package in claude-pr-review.yml
     "example.com", "example.org",         # reserved for documentation
     "127.0.0.1",                          # the loopback servers of the transport tests
     "hook.invalid",                       # test receivers below the reserved .invalid name

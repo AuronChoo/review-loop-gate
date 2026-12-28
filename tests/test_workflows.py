@@ -23,7 +23,7 @@ def read(path):
 
 class ReusableWorkflowTests(unittest.TestCase):
     def test_the_workflow_set_is_the_expected_one(self):
-        self.assertEqual(sorted(p.name for p in WF.glob("*.yml")), sorted(REUSABLE + ("tests.yml",)))
+        self.assertEqual(sorted(p.name for p in WF.glob("*.yml")), sorted(REUSABLE + ("tests.yml", "claude-pr-review.yml")))
 
     def test_each_is_call_only_and_never_runs_pull_request_code(self):
         for name in REUSABLE:
@@ -155,6 +155,41 @@ class TestWorkflowTests(unittest.TestCase):
         self.assertIn("runs-on: ubuntu-24.04", text)
         for banned in ("secrets.", "pull_request_target", "workflow_run", ": write", "self-hosted"):
             self.assertNotIn(banned, text, banned)
+
+
+class ClaudeReviewWorkflowTests(unittest.TestCase):
+    """This repository is public: the review job must never run fork code, read a secret or use a self-hosted runner."""
+
+    def setUp(self):
+        self.text = read(WF / "claude-pr-review.yml")
+
+    def test_only_pull_request_starts_it_and_fork_draft_and_bot_prs_are_skipped(self):
+        on = self.text[self.text.index("\non:\n"):self.text.index("\npermissions: {}\n")]
+        self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):", on), ["pull_request"])
+        self.assertIn("    types: [opened, ready_for_review]", on)
+        self.assertNotIn("pull_request_target", self.text)
+        self.assertIn("    if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == "
+                      "github.repository && github.event.pull_request.user.type != 'Bot' }}\n", self.text)
+
+    def test_it_reads_no_secret_and_runs_on_a_github_hosted_runner(self):
+        self.assertEqual(SECRET_READ.findall(self.text), [])
+        self.assertNotRegex(self.text.replace(" ", ""), r"\(secrets\)")
+        self.assertEqual(re.findall(r"(?m)^    runs-on: (\S+)", self.text), ["ubuntu-24.04"])
+        self.assertEqual(re.findall(r"(?m)^      ([a-z-]+): (read|write)$", self.text),
+                         [("contents", "read"), ("pull-requests", "write"), ("id-token", "write")])
+
+    def test_an_empty_rule_variable_skips_the_review(self):
+        checkout = self.text[self.text.index("        id: checkout\n"):self.text.index("        id: diff\n")]
+        self.assertIn("        if: ${{ vars.CLAUDE_REVIEW_FEDERATION_RULE_ID != '' }}", checkout)
+        for step, needs in (("diff", "checkout"), ("install", "diff"), ("review", "install"), ("comment", "review")):
+            self.assertIn("        id: %s\n        if: ${{ steps.%s.outcome == 'success' }}\n" % (step, needs), self.text)
+        self.assertIn("          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.CLAUDE_REVIEW_FEDERATION_RULE_ID }}\n", self.text)
+        self.assertNotIn("fdrl_", self.text)
+
+    def test_claude_gets_only_read_tools_inside_the_checkout(self):
+        self.assertIn('--restricted --permission-mode dontAsk --tools "Read,Grep,Glob" \\\n', self.text)
+        self.assertNotIn("allowedTools", self.text)
+        self.assertIn("env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL", self.text)
 
 
 if __name__ == "__main__":
