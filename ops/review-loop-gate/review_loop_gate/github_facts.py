@@ -246,7 +246,8 @@ def gather_facts(api_get, repo, pr, webhook_configured, own_workflows=(), raw_pr
     if _has_ci_result(runs, statuses, review):
         facts["ci"], facts["failing"] = ci_state(runs, statuses)
     else:
-        if review and _has_ci_result(runs, statuses, None):
-            facts["gate_ci"] = ci_state(runs, statuses)[0]  # what the gate, which has no review mode, saw
+        if review:  # what the gate, which has no review mode, sees
+            seen = _has_ci_result(runs, statuses, None)
+            facts["gate_ci"] = ci_state(runs, statuses)[0] if seen else ci_without_results(api_get, repo, pr, own_workflows)
         facts["ci"] = ci_without_results(api_get, repo, pr, own_workflows, review[1] if review else None)
     return facts

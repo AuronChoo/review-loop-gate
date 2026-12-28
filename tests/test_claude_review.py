@@ -20,7 +20,7 @@ import test_sweep as tsw  # noqa: E402
 from review_loop_gate import auto_merge as am  # noqa: E402
 from review_loop_gate import claude_review as cr  # noqa: E402
 from review_loop_gate import sweep  # noqa: E402
-from review_loop_gate.github_facts import ApiError  # noqa: E402
+from review_loop_gate.github_facts import ApiError, gather_facts  # noqa: E402
 
 HEAD, OLD, REPO, CODEX = tam.HEAD, tam.OLD, tam.REPO, tam.CODEX
 NOW = 1_800_000_000
@@ -572,6 +572,23 @@ class SweepModes(unittest.TestCase):
         for mode, want in (("codex", "ready_unmerged"), ("either", "ci_stuck"), ("both", "ci_stuck"), ("claude", "ci_stuck")):
             rc, plan = case.run_plan(REVIEW_LOOP_REVIEW_MODE=mode, **kw)
             self.assertEqual([i["payload"].get("type") for i in plan["items"]], [want], mode)
+
+    def test_the_gate_ci_state_is_the_one_without_a_review_mode(self):
+        """gate_ci with a review mode = ci without one, whatever is on the head and in the workflow list."""
+        mine = {"id": 5, "name": cr.JOB_NAME, "status": "completed", "conclusion": "success"}
+        other = dict(mine, id=6, name="test")
+        review = {"name": "Claude PR Review", "path": cr.WORKFLOW_PATH, "state": "active"}
+        main_ci = {"name": "Main CI", "path": ".github/workflows/ci.yml", "state": "active"}
+        for checks, workflows in itertools.product(([], [mine], [other], [mine, other]), ([], [review], [review, main_ci])):
+            gh = tam.FakeGitHub()
+            gh.add_pr(1, ["src/a.py"])
+            gh.routes["/repos/%s/commits/%s/check-runs" % (REPO, HEAD)] = {"check_runs": checks}
+            gh.routes["/repos/%s/actions/workflows" % REPO] = {"workflows": workflows}
+            get = run_gate.GitHub(tam.env(), gh).get
+            plain = gather_facts(get, REPO, 1, True)
+            strict = gather_facts(get, REPO, 1, True, review=cr.not_ci("either"))
+            self.assertNotIn("gate_ci", plain)
+            self.assertEqual(strict.get("gate_ci", strict["ci"]), plain["ci"], (checks, workflows))
 
     def test_the_default_payload_keeps_its_keys(self):
         f = self.f()
