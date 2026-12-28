@@ -92,7 +92,8 @@ jobs:
           rm pkg.tgz
           echo "$CLAUDE_SHA256  claude" | sha256sum -c -
 
-      # --restricted keeps the file tools inside the checkout, also through symlinks. There is no allow rule on
+      # --restricted keeps the file tools inside the checkout, also through symlinks, and in this version loads no
+      # CLAUDE.md, rule, hook or setting of the PR (tested). CLAUDE_CODE_DISABLE_CLAUDE_MDS is a second switch. There is no allow rule on
       # purpose: a bare `Read` rule would allow every file that the runner user can read.
       - name: Review with Claude (read-only tools)
         id: review
@@ -100,6 +101,7 @@ jobs:
         continue-on-error: true
         timeout-minutes: 15
         env:
+          CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1'
           ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.CLAUDE_REVIEW_FEDERATION_RULE_ID }}
           ANTHROPIC_ORGANIZATION_ID: 0d0c36e1-2c58-43a5-afc9-b8cc14121867
           ANTHROPIC_SERVICE_ACCOUNT_ID: svac_015frghBqH8DWeUgQaKCJSfj

@@ -77,7 +77,7 @@ SUMMARY = {
     "draft_idle": "draft PR with no activity",
     "claude_review_missing": (
         "no finished Claude review counts for the live head and the review mode needs one; read the run of the"
-        " Claude review workflow and run it again, or have a human decide when the PR changes a workflow"
+        " Claude review workflow and run it again, or have a human decide when the PR changes a file that steers its own review"
     ),
     "claude_p1_open": "the latest Claude review found a P1; fix it and push, or run the review again if it is wrong",
     "ready_unmerged": "Codex done, no unresolved findings, CI green or absent; merge it or say why not",

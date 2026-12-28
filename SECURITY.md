@@ -13,7 +13,7 @@
 | sweep 成环或刷屏 | sweep 只读 PR、只写 commit status（不触发 workflow），从不留言或重触发 Codex／CI；每个 head 每类事件有次数上限，`escalate` 与 `codex_request` 每个 head 一次；每次运行最多 `max_events` 个。 |
 | PR 内容伪造 sweep 输入 | Codex 状态标记、回执与 P1 只认 `chatgpt-codex-connector[bot]` 写的内容；其他人能影响的只有「最近一次 `@codex review` 的时间」（只会推迟 `codex_request`）；等级只能用标签调低（加标签需要 repo 写权限），正文只能调高，改动 `.github/workflows/` 的 PR 一律 L3。 |
 | 自动合并放过高风险改动 | 只有不是 L3 的 PR 会被合并；L3 由路径规则（`path_rules.json` 加调用方 `l3_paths`，按新旧路径、不分大小写）、`risk:L3` 标签或 `risk_tier: L3` 决定，标签调不低路径 L3；合并判断不读本 job 写的标签，手工加 `auto-merge` 无效，审批标签与 hold 标签只会挡住合并。另需 CI 绿、当前 head 已按 `review_mode` 审完（默认：Codex）、P1 为 0、无未勾选任务项；合并钉住评估时的 head SHA。 |
-| 伪造 Claude 的审查结果（`review_mode` 不是 `codex` 时） | 不读留言，也不读 check：两者都能由调用方的任何 workflow 以 `github-actions[bot]` 写出。只读固定路径的 workflow 的 `pull_request` 运行，与固定名称的 job 与步骤的结果；运行的 head 必须是当前 head 的完整 SHA，来源必须是同一 repo 的同一分支。PR 改了 `.github/workflows/` 或 `.github/actions/` 时，结果不算审完。读不到或格式不对时不合并。fork PR 从不合并，它的运行也不算。 |
+| 伪造 Claude 的审查结果（`review_mode` 不是 `codex` 时） | 不读留言，也不读 check：两者都能由调用方的任何 workflow 以 `github-actions[bot]` 写出。只读固定路径的 workflow 的 `pull_request` 运行，与固定名称的 job 与步骤的结果；运行的 head 必须是当前 head 的完整 SHA，来源必须是同一 repo 的同一分支。PR 改了能影响自己审查的文件（`.github/workflows/`、`.github/actions/`、`CLAUDE.md`、`CLAUDE.local.md`、`.claude/`、`.gitattributes`）时，结果不算审完，但其中的 P1 仍然挡。读不到或格式不对时不合并。fork PR 从不合并，它的运行也不算。 |
 | 供应链：所有者账号被盗 | 已钉住的 SHA 不变，攻击者无法改动现有调用方实际运行的模板；但可诱导调用方升级到恶意 SHA。缓解：账号开启 2FA／passkey，升级必须审 diff。 |
 
 ## 必要条件

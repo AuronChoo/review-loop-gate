@@ -324,6 +324,15 @@ class Gather(unittest.TestCase):
             self.assertTrue(self.gather([run()], {1: [job()]}, **kw)["untrusted"], kw)
         self.assertFalse(self.gather([run()], {1: [job()]}, files=["docs/.github/workflows/x.yml"])["untrusted"])
 
+    def test_a_pr_that_changes_what_claude_or_git_reads_is_untrusted(self):
+        for path in ("CLAUDE.md", "CLAUDE.local.md", "src/CLAUDE.md", "claude.MD", ".claude", ".claude/CLAUDE.md", ".claude/rules/a.md",
+                     ".claude/settings.json", ".claude/settings.local.json", "src/.claude/rules/a.md", ".gitattributes", "src/.gitattributes"):
+            for kw in ({"files": ["src/a.py", path]}, {"previous_files": [path]}):
+                self.assertTrue(self.gather([run()], {1: [job()]}, **kw)["untrusted"], (path, kw))
+            self.assertEqual(self.state([run()], {1: [job(cr.P1)]}, files=[path]), (cr.REVIEWED, cr.P1, True), path)
+        for path in ("docs/CLAUDE.md.txt", "docs/claude.py", "src/claude/a.py", ".claude-pr-review/x", "a.gitattributes", ".gitignore"):
+            self.assertFalse(self.gather([run()], {1: [job()]}, files=[path])["untrusted"], path)
+
     def test_an_untrusted_result_never_clears_a_p1(self):
         kw = {"files": [".github/workflows/x.yml"]}
         same = {1: [job(cr.P1, at=NOW - H), job()]}

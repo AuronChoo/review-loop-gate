@@ -197,6 +197,7 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
     def test_claude_gets_only_read_tools_inside_the_checkout(self):
         self.assertIn('--restricted --permission-mode dontAsk --tools "Read,Grep,Glob" \\\n', self.text)
         self.assertNotIn("allowedTools", self.text)
+        self.assertIn("          CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1'\n", self.text)
         self.assertIn("env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL", self.text)
 
     def test_a_pr_cannot_hide_its_diff_with_gitattributes_or_gitmodules(self):

@@ -6,9 +6,9 @@ so any workflow of the repository could forge them. A run and its steps come fro
 run's own workflow file decides which result step succeeds.
 
 A run counts for a PR when GitHub says: this workflow path, event pull_request, head repository = this
-repository, head branch = the PR's, run title = RUN_TITLE with the PR's number, created after the PR. A PR that changes a file below .github/workflows/
-or .github/actions/ can rewrite its own review, so its result never counts as a review (untrusted), but a
-P1 in it still blocks.
+repository, head branch = the PR's, run title = RUN_TITLE with the PR's number, created after the PR. A PR that changes a path of
+SELF_REVIEW_* can steer its own review, so its result never counts as a review (untrusted), but a P1 in it
+still blocks.
 
 gather() reads, everything else is pure. With review_mode "codex" (the default) nothing here is called.
 """
@@ -36,7 +36,11 @@ RESULT_STEPS = {
     "Result: reviewed, no P1": NO_P1,
     "Result: reviewed, P1 found": P1,
 }
+# A PR that changes one of these can steer its own review: the workflow, the instructions and settings that Claude
+# Code knows, or what git shows as a diff. The names and the directory below count at any depth.
 SELF_REVIEW_PATHS = (".github/workflows/", ".github/actions/")
+SELF_REVIEW_NAMES = frozenset({"claude.md", "claude.local.md", ".gitattributes"})
+SELF_REVIEW_DIR = ".claude"
 
 REVIEWED, IN_PROGRESS, FAILED, MISSING, UNKNOWN = "reviewed", "in_progress", "failed", "missing", "unknown"
 
@@ -137,7 +141,11 @@ def _pr_runs(api_get, repo, pr, branch, created_at):
 
 def _untrusted(facts):
     paths = [p for p in (facts.get("files") or []) + (facts.get("previous_files") or []) if isinstance(p, str)]
-    return any(p.casefold().startswith(SELF_REVIEW_PATHS) for p in paths)
+    for path in (p.casefold() for p in paths):
+        parts = path.split("/")
+        if path.startswith(SELF_REVIEW_PATHS) or parts[-1] in SELF_REVIEW_NAMES or SELF_REVIEW_DIR in parts:
+            return True
+    return False
 
 
 def gather(api_get, repo, facts):

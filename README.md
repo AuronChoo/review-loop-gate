@@ -136,7 +136,7 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 | `ci_red_stale`／`ci_stuck` | Codex 审完后 CI 红超过 `ci_red_hours`／没有结果超过 `ci_stuck_hours` | owner | 提醒 |
 | `merge_conflict` | 审完、CI 绿，但 PR 合不进 base，超过 `conflict_hours` | owner | 提醒 |
 | `rebase_required` | 审完、CI 绿、`mergeable` 不是 false，但 head 落后 base，且 base 自分岔点后改过的文件与本 PR 改的文件有交集（见下），超过 `conflict_hours`；这时不发 `ready_unmerged`／`approval_needed` | owner（先更新 base：rebase 或把 base merge 进来，再让闸门对新 head 重跑） | 提醒 |
-| `claude_review_missing` | 只在 `review_mode` 为 `both`／`claude`：当前 head 没有可用的 Claude 审查（没有运行、失败、还在跑、读不到，或 PR 改了 workflow），超过 `codex_wait_minutes` | owner | 提醒 |
+| `claude_review_missing` | 只在 `review_mode` 为 `both`／`claude`：当前 head 没有可用的 Claude 审查（没有运行、失败、还在跑、读不到，或 PR 改了能影响自己审查的文件），超过 `codex_wait_minutes` | owner | 提醒 |
 | `claude_p1_open` | 只在 `review_mode` 不是 `codex`：最近一次 Claude 审查有 P1，超过 `findings_hours`（已到轮数上限时改发 `round_cap_p1`） | owner | 提醒 |
 | `ready_unmerged` | 审完、无未解决发现、CI 绿或无 CI，超过 `ready_hours`，等级不在 `approval_tiers` | owner | 提醒 |
 | `draft_idle` | draft 超过 `draft_hours` 没有更新 | owner | 提醒 |
@@ -338,7 +338,7 @@ Claude 的结果从哪里读：
 - 运行必须属于这个 PR：同一 repo 的分支、分支名相同、运行标题（`run-name`）是 `Claude PR Review #<PR 编号>`、在 PR 创建之后，而且 `head_sha` 等于当前 head 的完整 SHA。旧 head 的审查不算审完。
 - 当前 head 有多个结果时，以最新的为准。所以误报的 P1 可以重跑审查来更新。重跑失败时，先前的 P1 仍然算。
 - 只有对当前 head 的审查能清除 P1。当前 head 还没有结果时，任何旧 head 报过的 P1 都仍然挡住合并，即使中间某个 head 的审查没有 P1。
-- PR 改了 `.github/workflows/` 或 `.github/actions/` 时，它能改写自己的审查。这时 Claude 的结果不算审完（`claude_review_untrusted`），但 P1 仍然算，之后的「没有 P1」也不能清除它。`either` 要靠 Codex（有过 P1 时要由人合并，或先撤回 workflow 的改动）；`both` 与 `claude` 要由人合并。
+- PR 改了能影响自己审查的文件时，Claude 的「没有 P1」不可信。这些文件是 `.github/workflows/`、`.github/actions/`，以及任何目录里的 `CLAUDE.md`、`CLAUDE.local.md`、`.claude/`、`.gitattributes`。这时 Claude 的结果不算审完（`claude_review_untrusted`），但 P1 仍然算，之后的「没有 P1」也不能清除它。`either` 要靠 Codex（有过 P1 时要由人合并，或先撤回这些文件的改动）；`both` 与 `claude` 要由人合并。
 - 轮数上限：`either`／`both` 计两方审过的不同 commit；`claude` 只计 Claude 审过的。
 - `block_on: any`：算数的审查不能有任何未解决的发现。Claude 必须是 `no findings`（`claude_unresolved_findings`）。`either` 只凭 Claude 合并时，Codex 标记若写明有未解决发现，或多于一条，仍然挡。
 
