@@ -206,7 +206,8 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         script = """set -euo pipefail
         git() { command git -c user.name=a -c user.email=none -c commit.gpgsign=false "$@"; }
         git init -q .; echo one > f.txt
-        printf 'OLD\\0\\n' > 'was [x].png'; cp 'was [x].png' gone.png; cp 'was [x].png' x.png; git add .
+        printf 'OLD\\0\\n' > 'was [x].png'; cp 'was [x].png' gone.png; cp 'was [x].png' x.png
+        { printf '\\0\\n'; seq 200; } > moved.png; { echo; seq 300 500; } > note.txt; git add .
         git update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,mod
         git commit -qm base; sha=$(git rev-parse HEAD)
         echo '* -diff' > .gitattributes; echo HIDDEN-CHANGE >> f.txt
@@ -215,6 +216,7 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         printf '\\211PNG\\r\\n\\032\\n\\0\\0\\0\\rIHDR\\nRAW-BYTES\\n' > real.png
         printf '# \\0\\necho x\\n' > nul.py
         echo TEXT-REPLACES-BINARY > 'was [x].png'; git rm -q gone.png
+        git mv moved.png moved.sql; { seq 200; echo TEXT-IN-RENAMED-BINARY; } > moved.sql; git add moved.sql; git mv -- note.txt $'-\\t-\\tnote'
         git add .gitattributes .gitmodules f.txt text.png real.png nul.py sub 'was [x].png'
         git update-index --cacheinfo 160000,2222222222222222222222222222222222222222,mod
         git commit -qm change; mkdir .claude-pr-review
@@ -231,10 +233,13 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         self.assertIn("+TEXT-IN-PNG", diff)  # the content decides, not the extension
         self.assertIn("+NESTED-CHANGE", diff)
         self.assertIn("+TEXT-REPLACES-BINARY", diff)
+        self.assertIn("+TEXT-IN-RENAMED-BINARY", diff)
+        self.assertIn("rename from moved.png\nrename to moved.sql\n", diff)  # else the case above is not tested
+        self.assertNotIn("+400\n", diff)  # a renamed text file is not repeated, whatever its name is
         self.assertNotIn("RAW-BYTES", diff)  # a real binary file: its path here, its size in the log
         new = ["Binary files /dev/null and b/%s differ" % name for name in ("nul.py", "real.png")]
         self.assertEqual(re.findall(r"(?m)^Binary files .+$", diff),
-                         ["Binary files a/gone.png and /dev/null differ"] + new +
+                         ["Binary files a/gone.png and /dev/null differ", "Binary files a/moved.png and b/moved.sql differ"] + new +
                          ["Binary files a/was [x].png and b/was [x].png differ"] + new)  # not x.png, which did not change
         self.assertRegex(log, r"(?m)^ real\.png +\| +Bin 0 -> 27 bytes$")
         self.assertIn("a NUL byte can hide a text change from the diff", self.text)  # so the prompt sends Claude to the file

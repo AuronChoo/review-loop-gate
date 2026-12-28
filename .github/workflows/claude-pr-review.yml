@@ -73,9 +73,11 @@ jobs:
           git --attr-source="$no_attributes" diff --no-ext-diff --no-textconv --ignore-submodules=none "$sha" HEAD > .claude-pr-review/changes.diff
           # 1 line also hides text that replaces a binary file. So compare the new version of each such file with nothing:
           # text shows as a new file, and a file that is still binary gets its 1 line again.
-          git --attr-source="$no_attributes" diff --no-ext-diff --no-textconv --ignore-submodules=none --no-renames --numstat -z "$sha" HEAD |
-            while IFS= read -r -d '' entry; do
-              case "$entry" in $'-\t-\t'*) printf '%s\0' "${entry#$'-\t-\t'}" ;; esac
+          git --attr-source="$no_attributes" diff --no-ext-diff --no-textconv --ignore-submodules=none --numstat -z "$sha" HEAD |
+            while IFS= read -r -d '' entry; do  # "added TAB deleted TAB path"; a rename has no path here, but 2 more entries
+              path=${entry#*$'\t'*$'\t'}
+              if [ -z "$path" ]; then IFS= read -r -d '' _; IFS= read -r -d '' path; fi
+              case "$entry" in $'-\t-\t'*) printf '%s\0' "$path" ;; esac
             done |
             xargs -0 -r git --literal-pathspecs --attr-source="$no_attributes" diff --no-ext-diff --no-textconv --ignore-submodules=none \
               "$no_attributes" HEAD -- >> .claude-pr-review/changes.diff
