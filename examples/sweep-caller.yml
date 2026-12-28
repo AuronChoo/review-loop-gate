@@ -26,6 +26,7 @@ jobs:
       approval_tiers: L3
       l3_paths: "<EXTRA_L3_PATHS>"  # the same value as in the auto-merge caller; "" for none
       # review_mode: either  # the same value as in the auto-merge caller (and either_wait_minutes)
+      # claude_block_on: p1  # the value that the auto-merge caller uses; unset is p1 here
       dry_run: ${{ inputs.dry_run == true }}
     secrets:
       REVIEW_LOOP_WEBHOOK: ${{ secrets.REVIEW_LOOP_WEBHOOK }}

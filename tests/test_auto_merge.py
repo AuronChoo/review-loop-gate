@@ -902,7 +902,7 @@ class WorkflowFile(unittest.TestCase):
         self.assertNotIn("${{", run)
         for name in ("default_tier", "l3_paths", "l0_paths", "l1_paths", "l2_paths", "infra_paths", "auto_merge_label", "approval_label", "infra_label",
                      "hold_labels", "create_labels", "merge", "merge_l3", "delete_head_branch", "close_linked_issues", "block_on", "merge_method", "own_workflows", "dry_run", "pr_number",
-                     "review_mode", "either_wait_minutes"):
+                     "review_mode", "either_wait_minutes", "claude_block_on"):
             self.assertIn(": ${{ inputs.%s }}" % name, text, name)
 
     def test_caller_example_permissions_match(self):

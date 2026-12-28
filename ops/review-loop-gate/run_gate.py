@@ -179,6 +179,7 @@ def _sweep_config(env):
         l3_paths=env.get("REVIEW_LOOP_L3_PATHS") or "",
         review_mode=env.get("REVIEW_LOOP_REVIEW_MODE") or "",
         either_wait_minutes=env.get("REVIEW_LOOP_EITHER_WAIT_MINUTES"),
+        claude_block_on=env.get("REVIEW_LOOP_CLAUDE_BLOCK_ON") or "",
     )
 
 
@@ -801,6 +802,7 @@ def cmd_auto_merge(args, env, http, clock=time.time):
         merge_l3=env.get("REVIEW_LOOP_MERGE_L3") == "true",
         review_mode=env.get("REVIEW_LOOP_REVIEW_MODE") or "",
         either_wait_minutes=env.get("REVIEW_LOOP_EITHER_WAIT_MINUTES"),
+        claude_block_on=env.get("REVIEW_LOOP_CLAUDE_BLOCK_ON") or "",
     )
     method = dependabot_merge.parse_merge_method(env.get("REVIEW_LOOP_MERGE_METHOD") or "squash")
     dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true"
