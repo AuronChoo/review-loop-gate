@@ -1,0 +1,92 @@
+name: TEMP rounds token dry run
+
+# TEMPORARY, DO NOT MERGE. Answers one question: can the job's own github.token read the edit history
+# (userContentEdits) that the auto-merge round count needs? It runs the unchanged gate code at a
+# pinned SHA with dry_run on. The gate skips a PR that is not open, so the transport below shows the
+# merged sample PR as open, in memory only. The transport also refuses every call that could write.
+
+on:
+  pull_request:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  rounds-token-dry-run:
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # Same permissions as review-loop-auto-merge.yml and its callers.
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: read
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      GATE_REF: 21c1db21734bbcd6e68792f986231f56a33ea948
+      SAMPLE_PR: "33"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.GATE_REF }}
+          path: gate
+          persist-credentials: false
+      - name: Dry-run the pinned gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_LOOP_DRY_RUN: "true"
+          REVIEW_LOOP_MERGE: "false"
+          REVIEW_LOOP_CREATE_LABELS: "false"
+          REVIEW_LOOP_CLOSE_LINKED_ISSUES: "false"
+          REVIEW_LOOP_DEFAULT_TIER: L3
+          REVIEW_LOOP_APPROVAL_LABEL: needs-auron-approval
+          REVIEW_LOOP_AUTO_MERGE_LABEL: auto-merge
+          REVIEW_LOOP_INFRA_LABEL: infra
+          REVIEW_LOOP_OWN_WORKFLOWS: Review Loop,Review Loop Sweep,Dependabot Merge,Auto Merge
+        run: |
+          set -euo pipefail
+          test "$(git -C gate rev-parse HEAD)" = "$GATE_REF"
+          cat >"$RUNNER_TEMP/probe.py" <<'PY'
+          import json, os, sys
+          sys.path.insert(0, os.path.abspath("gate/ops/review-loop-gate"))
+          import run_gate
+
+          repo, pr = os.environ["GITHUB_REPOSITORY"], os.environ["SAMPLE_PR"]
+          pull = "/repos/%s/pulls/%s" % (repo, pr)
+          refused = []
+
+          def http(method, url, headers, body=None):
+              path = url.split("?")[0]
+              query = json.loads(body).get("query", "") if body else ""
+              read = method == "GET" or (
+                  method == "POST" and path.endswith("/graphql") and query.startswith("query"))
+              if not read:
+                  refused.append(method)
+                  print("probe: REFUSED %s %s" % (method, path))
+                  return 403, b""
+              status, raw = run_gate.urllib_request(method, url, headers, body)
+              note = ""
+              if "userContentEdits" in query:
+                  reply = json.loads(raw) if raw else {}
+                  node = (reply.get("data") or {}).get("node") or {}
+                  edits = node.get("userContentEdits") or {}
+                  note = " userContentEdits total=%s with_body=%d errors=%s" % (
+                      edits.get("totalCount"),
+                      sum(isinstance((n or {}).get("diff"), str) for n in edits.get("nodes") or []),
+                      json.dumps(reply.get("errors")))
+              elif method == "GET" and path.endswith(pull) and status == 200:
+                  obj = json.loads(raw)
+                  note = " state %s shown as open" % obj.get("state")
+                  obj.update(state="open", merged=False, merged_at=None)
+                  raw = json.dumps(obj).encode()
+              print("probe: %s %s -> %s%s" % (method, path, status, note))
+              return status, raw
+
+          code = run_gate.main(["auto-merge", "--pr", pr], http=http)
+          print("probe: refused_writes=%d exit=%d" % (len(refused), code))
+          sys.exit(code or (1 if refused else 0))
+          PY
+          /usr/bin/python3 -I -S -B "$RUNNER_TEMP/probe.py"
