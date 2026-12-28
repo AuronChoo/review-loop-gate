@@ -229,6 +229,10 @@ def run(rid=1, sha=HEAD, at=PUSHED, status="completed", conclusion="success", **
     return r
 
 
+def cr_runs_path():
+    return "/repos/%s/actions/workflows/%s/runs" % (REPO, cr.WORKFLOW_FILE)
+
+
 def job(result=cr.NONE, at=NOW - 5 * M, **kw):
     steps = [{"name": "Post the review comment", "conclusion": "success"}]
     steps += [{"name": n, "conclusion": "success" if v == result else "skipped"} for n, v in cr.RESULT_STEPS.items()]
@@ -365,7 +369,7 @@ class Gather(unittest.TestCase):
 
 
 class AutoMergeEndToEnd(unittest.TestCase):
-    RUNS = "/repos/%s/actions/workflows/claude-pr-review.yml/runs" % REPO
+    RUNS = cr_runs_path()
 
     def setUp(self):
         self.gh = tam.FakeGitHub()
@@ -540,6 +544,34 @@ class SweepModes(unittest.TestCase):
                 self.assertEqual(self.types(f, mode), ["claude_review_missing"], (mode, status))
             want = ["ready_unmerged"] if status in (cr.FAILED, cr.MISSING) else []
             self.assertEqual(self.types(f, "either"), want, status)
+
+    def test_the_green_claude_check_is_not_ci_and_the_gate_is_not_replayed_twice(self):
+        """Main CI never started. The sweep must not ask to merge, and must not notify again for the gate."""
+        case = tsw.EndToEnd("run_plan")
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        gh, base = case.gh, "/repos/%s" % REPO
+        pr7 = gh.routes[base + "/pulls/7"]
+        pr7.update(created_at=iso(NOW - 9 * H), user=tam.HUMAN)
+        pr7["head"]["ref"] = "feature"
+        gh.routes[base + "/issues/7/comments"][0]["body"] = tam.marker_body(tsw.HEAD)
+        gh.routes["%s/commits/%s/check-runs" % (base, tsw.HEAD)] = {"check_runs": [
+            {"id": 5, "name": cr.JOB_NAME, "status": "completed", "conclusion": "success", "started_at": iso(NOW - 9 * H)}]}
+        gh.routes[base + "/actions/workflows"] = {"workflows": [
+            {"name": "Main CI", "path": ".github/workflows/ci.yml", "state": "active"},
+            {"name": "Claude PR Review", "path": cr.WORKFLOW_PATH, "state": "active"}]}
+        gh.routes[cr_runs_path()] = {"workflow_runs": [run(sha=tsw.HEAD, at=NOW - 8 * H, display_title="Claude PR Review #7")]}
+        gh.routes[base + "/actions/runs/1/jobs"] = {"jobs": [job(at=NOW - 7 * H)]}
+        kw = {"REVIEW_LOOP_THRESHOLDS": "ci_stuck_hours=2"}
+        rc, plan = case.run_plan(**kw)  # the gate saw a green check; its missed event goes first
+        self.assertEqual([i["mode"] for i in plan["items"]], ["gate"])
+        event = plan["items"][0]["payload"]["event_id"]
+        rc, plan = case.run_plan(REVIEW_LOOP_REVIEW_MODE="either", **kw)
+        self.assertEqual([i["payload"]["event_id"] for i in plan["items"]], [event])
+        self.assertEqual(case.deliver(), 0)
+        for mode, want in (("codex", "ready_unmerged"), ("either", "ci_stuck"), ("both", "ci_stuck"), ("claude", "ci_stuck")):
+            rc, plan = case.run_plan(REVIEW_LOOP_REVIEW_MODE=mode, **kw)
+            self.assertEqual([i["payload"].get("type") for i in plan["items"]], [want], mode)
 
     def test_the_default_payload_keeps_its_keys(self):
         f = self.f()

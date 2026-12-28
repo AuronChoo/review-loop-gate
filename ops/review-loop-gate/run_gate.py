@@ -217,7 +217,8 @@ def cmd_sweep_plan(args, env, http, clock):
     fix_round = cfg.t["max_fix_round_lines"] > 0 or cfg.t["max_new_files_per_round"] > 0
     for pr in numbers:
         try:
-            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post, read_fix_round=fix_round)
+            review = claude_review.not_ci(cfg.review_mode)
+            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post, read_fix_round=fix_round, review=review)
             claude_review.attach(gh.get, repo, facts, cfg.review_mode)
         except ApiError as exc:
             errors += 1
@@ -235,7 +236,12 @@ def cmd_sweep_plan(args, env, http, clock):
             bots["unresponsive"] += flags["rebase_unanswered"]
             bots["stale_30d"] += flags["stale_30d"]
         head = (facts.get("head_sha") or "")[:12]
-        rec = decide(facts, cfg.owner, cfg.cc)
+        # The replay must give the event id of the gate, and that has the CI state in it. A Dependabot PR
+        # stays with the rules of mode codex.
+        gate_facts = dict(facts, ci=facts.get("gate_ci", facts.get("ci")))
+        if flags is not None:
+            facts = gate_facts
+        rec = decide(gate_facts, cfg.owner, cfg.cc)
         if rec["decision"] in model.NOTIFY_DECISIONS:
             payload = build_payload(rec)
             if payload["event_id"] not in (facts.get("gate_sent") or []):
