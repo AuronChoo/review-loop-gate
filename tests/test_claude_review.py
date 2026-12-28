@@ -320,6 +320,16 @@ class Gather(unittest.TestCase):
             self.assertTrue(self.gather([run()], {1: [job()]}, **kw)["untrusted"], kw)
         self.assertFalse(self.gather([run()], {1: [job()]}, files=["docs/.github/workflows/x.yml"])["untrusted"])
 
+    def test_an_untrusted_result_never_clears_a_p1(self):
+        kw = {"files": [".github/workflows/x.yml"]}
+        same = {1: [job(cr.P1, at=NOW - H), job()]}
+        self.assertEqual(self.state([run(run_attempt=2)], same, **kw), (cr.REVIEWED, cr.NONE, True))
+        older = [run(2), run(1, sha=OLD)]
+        jobs = {1: [job(cr.P1, at=NOW - H)], 2: [job()]}
+        self.assertEqual(self.state(older, jobs, **kw), (cr.REVIEWED, cr.NONE, True))
+        self.assertEqual(self.state(older, jobs), (cr.REVIEWED, cr.NONE, False))
+        self.assertEqual(self.state([run()], {1: [job()]}, **kw), (cr.REVIEWED, cr.NONE, False))
+
     def test_unreadable_or_odd_payloads_are_unknown(self):
         two = job()
         two["steps"] = [{"name": n, "conclusion": "success"} for n in cr.RESULT_STEPS]
@@ -455,14 +465,21 @@ class SweepModes(unittest.TestCase):
         self.assertEqual(self.types(f, "codex"), [])
 
     def test_claude_p1(self):
-        f = self.f(claude(findings=cr.P1, at=NOW - 5 * H, commits=[tsw.HEAD]))
+        f = self.f(claude(findings=cr.P1, at=NOW - 5 * H, since=NOW - 6 * H, commits=[tsw.HEAD]))
         for mode in ("either", "both", "claude"):
             self.assertEqual(self.types(f, mode), ["claude_p1_open"], mode)
         self.assertEqual(self.types(f, "codex"), ["ready_unmerged"])
 
+    def test_an_earlier_p1_is_not_reported_right_after_a_new_push(self):
+        old = dict(p1=True, at=NOW - 9 * H, commits=[tsw.OLD])
+        for mode in ("either", "both", "claude"):
+            self.assertEqual(self.types(self.f(claude(cr.IN_PROGRESS, since=NOW - 5 * H, **old)), mode), [], mode)
+            self.assertEqual(self.types(self.f(claude(cr.FAILED, since=NOW - H, **old)), mode), [], mode)
+            self.assertEqual(self.types(self.f(claude(cr.FAILED, since=NOW - 5 * H, **old)), mode), ["claude_p1_open"], mode)
+
     def test_claude_p1_at_the_round_cap_goes_to_a_human(self):
         commits = ["1" * 40, "2" * 40, tsw.HEAD]
-        f = self.f(claude(findings=cr.P1, at=NOW - 5 * H, commits=commits))
+        f = self.f(claude(findings=cr.P1, at=NOW - 5 * H, since=NOW - 6 * H, commits=commits))
         for mode in ("either", "both", "claude"):
             self.assertEqual(self.types(f, mode), ["round_cap_p1"], mode)
 

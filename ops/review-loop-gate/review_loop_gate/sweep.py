@@ -524,7 +524,10 @@ def _mode_candidates(f, now, cfg):
         return out
     out = [c for c in out if c[0] not in _LANDING]
     if claude["p1"] is True:
-        age = _age(now, claude["at"])
+        if why == "claude_review_in_progress":
+            return out  # the P1 may be of an earlier head, and this review may clear it
+        times = (claude["at"], f.get("head_pushed_at"), claude["since"])
+        age = _age(now, max([x for x in times if isinstance(x, (int, float))], default=None))
         capped = rounds_of(g["reviewed"]) >= ROUND_CAPS[f["tier"]]
         if capped and not any(c[0] in ROUND_CAP_TYPES for c in out):
             out.append(("round_cap_p1", age))

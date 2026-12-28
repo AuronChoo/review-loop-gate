@@ -146,7 +146,8 @@ def gather(api_get, repo, facts):
     status, for the live head: reviewed (its newest result), in_progress (a run has not ended), failed (runs
     ended, none has a result), missing (no run), unknown (unreadable or odd payload: fail closed).
     p1: the newest result on the live head decides; without one, the newest result on an earlier head
-    does, so a P1 stays open until Claude reviews a later head. Every attempt of a run is read, so a failed
+    does, so a P1 stays open until Claude reviews a later head. When the PR is untrusted, no result clears a
+    P1: the newest P1 of any head decides, until the PR no longer changes a workflow. Every attempt of a run is read, so a failed
     re-run does not hide the P1 of the attempt before it. commits: each commit with a result (rounds).
     since: when the newest run for the live head was created. at: when the deciding result was completed.
     """
@@ -173,6 +174,9 @@ def gather(api_get, repo, facts):
     results.sort()
     on_head = [r for r in results if r[2] == head]
     deciding = (on_head or results or [None])[-1]
+    untrusted = _untrusted(facts)
+    if untrusted:
+        deciding = ([r for r in results if r[3] == P1] or [deciding])[-1]
     live = [r for r in runs if r["sha"] == head]
     if any(not r["done"] for r in live):
         status = IN_PROGRESS
@@ -187,7 +191,7 @@ def gather(api_get, repo, facts):
         at=deciding[0] if deciding else None,
         since=max(r["at"] for r in live) if live else None,
         commits=sorted({r[2] for r in results}),
-        untrusted=_untrusted(facts),
+        untrusted=untrusted,
     )
 
 
