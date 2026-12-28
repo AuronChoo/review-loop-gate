@@ -84,6 +84,14 @@ on:
         description: p1 (only an unresolved Codex P1 blocks) or any (also any unresolved Codex finding).
         type: string
         default: p1
+      review_mode:
+        description: 'Whose review counts for a merge: codex, either, both or claude. claude, both and either read the runs of the caller''s claude-pr-review.yml. See README (Review mode).'
+        type: string
+        default: codex
+      either_wait_minutes:
+        description: 'review_mode either: minutes that Codex gets for a head before a Claude review alone counts (0..1440).'
+        type: number
+        default: 60
       merge_method:
         description: squash, merge or rebase.
         type: string
@@ -192,6 +200,8 @@ jobs:
           REVIEW_LOOP_DELETE_HEAD_BRANCH: ${{ inputs.delete_head_branch }}
           REVIEW_LOOP_CLOSE_LINKED_ISSUES: ${{ inputs.close_linked_issues }}
           REVIEW_LOOP_BLOCK_ON: ${{ inputs.block_on }}
+          REVIEW_LOOP_REVIEW_MODE: ${{ inputs.review_mode }}
+          REVIEW_LOOP_EITHER_WAIT_MINUTES: ${{ inputs.either_wait_minutes }}
           REVIEW_LOOP_MERGE_METHOD: ${{ inputs.merge_method }}
           REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
           REVIEW_LOOP_DRY_RUN: ${{ inputs.dry_run }}

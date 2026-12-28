@@ -11,7 +11,7 @@
 
 ## 什么算 P1
 
-- 一般流程下，gate 会合并不该合并的 PR：没有 Codex 审完的 head、CI 未绿、仍有未解决的 P1、带 hold 或审批标签、或 L3（调用方没有开 `merge_l3`）。
+- 一般流程下，gate 会合并不该合并的 PR：没有按调用方 `review_mode` 审完的 head（默认：Codex）、CI 未绿、仍有未解决的 P1、带 hold 或审批标签、或 L3（调用方没有开 `merge_l3`）。
 - 事实读不到、分页读不完整或格式不对时，结果是「可以合并」。读不到必须 fail closed。
 - 合并、删分支或关 issue 没有钉住评估时的 head SHA，或作用到别的 PR、别的 repo。
 - 信任了不该信任的写入者：例如把 `chatgpt-codex-connector[bot]` 以外的留言当成 Codex 的结果，或让 PR 正文调低风险等级。

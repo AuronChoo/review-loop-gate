@@ -2,9 +2,14 @@
 
 import pathlib
 import re
+import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "ops" / "review-loop-gate"))
+
+from review_loop_gate import claude_review  # noqa: E402
+
 WF = ROOT / ".github" / "workflows"
 SECRETS = ("REVIEW_LOOP_WEBHOOK", "REVIEW_LOOP_WEBHOOK_KEY", "REVIEW_LOOP_SIGNING_KEY")
 SECRET_LINE = re.compile(r"^\s+([A-Z_]+): \$\{\{ secrets\.([A-Z_]+) \}\}$", re.M)
@@ -165,8 +170,9 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
 
     def test_only_pull_request_starts_it_and_fork_draft_and_bot_prs_are_skipped(self):
         on = self.text[self.text.index("\non:\n"):self.text.index("\npermissions: {}\n")]
+        self.assertIn("  group: claude-pr-review-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n", self.text)
         self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):", on), ["pull_request"])
-        self.assertIn("    types: [opened, ready_for_review]", on)
+        self.assertIn("    types: [opened, reopened, synchronize, ready_for_review]", on)
         self.assertNotIn("pull_request_target", self.text)
         self.assertIn("    if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == "
                       "github.repository && github.event.pull_request.user.type != 'Bot' }}\n", self.text)
@@ -190,6 +196,19 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         self.assertIn('--restricted --permission-mode dontAsk --tools "Read,Grep,Glob" \\\n', self.text)
         self.assertNotIn("allowedTools", self.text)
         self.assertIn("env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL", self.text)
+
+    def test_the_review_rules_come_from_the_merge_base(self):
+        self.assertIn('git show "$sha:REVIEW.md" > .claude-pr-review/REVIEW.md\n', self.text)
+        self.assertIn("            Read .claude-pr-review/REVIEW.md first", self.text)
+
+    def test_the_result_steps_are_the_ones_the_gate_reads(self):
+        self.assertEqual(pathlib.PurePosixPath(claude_review.WORKFLOW_PATH).name, "claude-pr-review.yml")
+        self.assertIn("  %s:\n    name: %s\n" % (claude_review.JOB_NAME, claude_review.JOB_NAME), self.text)
+        steps = self.text[self.text.index("      - name: 'Result: "):self.text.index("      - name: Show a failed review")]
+        self.assertEqual(steps, "".join(
+            "      - name: '%s'\n        if: ${{ steps.comment.outcome == 'success' && steps.comment.outputs.result == '%s' }}\n"
+            "        run: 'true'\n" % item for item in claude_review.RESULT_STEPS.items()) + "\n")
+        self.assertIn("core.setOutput('result', of('P1').length ? 'p1' : findings.length ? 'no_p1' : 'none');", self.text)
 
 
 if __name__ == "__main__":

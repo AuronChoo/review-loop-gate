@@ -1,0 +1,473 @@
+"""review_mode: whose review allows a merge. Mode "either" has the most cases: one side may land a PR alone."""
+
+import contextlib
+import datetime
+import io
+import itertools
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "ops" / "review-loop-gate"))
+
+import run_gate  # noqa: E402
+import test_auto_merge as tam  # noqa: E402
+import test_sweep as tsw  # noqa: E402
+from review_loop_gate import auto_merge as am  # noqa: E402
+from review_loop_gate import claude_review as cr  # noqa: E402
+from review_loop_gate import sweep  # noqa: E402
+from review_loop_gate.github_facts import ApiError  # noqa: E402
+
+HEAD, OLD, REPO, CODEX = tam.HEAD, tam.OLD, tam.REPO, tam.CODEX
+NOW = 1_800_000_000
+M, H = 60, 3600
+PUSHED = NOW - 10 * M  # the default wait for Codex (60 minutes) is not over
+LONG_AGO = NOW - 61 * M
+STEP = {v: k for k, v in cr.RESULT_STEPS.items()}
+
+
+def iso(ts):
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def claude(status=cr.REVIEWED, findings=cr.NONE, **kw):
+    reviewed = status == cr.REVIEWED
+    base = {"status": status, "findings": findings if reviewed else None, "p1": reviewed and findings == cr.P1,
+            "at": NOW - 5 * M if reviewed else None, "since": None if status == cr.MISSING else PUSHED,
+            "commits": [HEAD] if reviewed else [], "untrusted": False}
+    base.update(kw)
+    return base
+
+
+def codex(**kw):
+    return [{"actor": CODEX, "body": tam.marker_body(**kw)}]
+
+
+CODEX_STATES = {  # name -> (comments, codex-mode reason)
+    "done": (codex(), None),
+    "running": (codex(status="in_progress"), "codex_review_in_progress"),
+    "failed": (codex(status="failed"), "codex_review_in_progress"),
+    "stale": (codex(sha=OLD), "codex_review_stale_head"),
+    "absent": ([], "no_codex_review"),
+}
+CLAUDE_STATES = {
+    "done": claude(),
+    "minor": claude(findings=cr.NO_P1),
+    "p1": claude(findings=cr.P1),
+    "running": claude(cr.IN_PROGRESS),
+    "failed": claude(cr.FAILED),
+    "missing": claude(cr.MISSING),
+    "unknown": claude(cr.UNKNOWN),
+    "untrusted": claude(untrusted=True),
+}
+
+
+def pr(codex_state="done", claude_state="done", pushed=PUSHED, **kw):
+    comments = CODEX_STATES[codex_state][0]
+    got = dict(CLAUDE_STATES[claude_state])
+    if got["since"] is not None:
+        got["since"] = pushed
+    base = dict(comments=comments, reviewed=[HEAD] if codex_state == "done" else [], head_pushed_at=pushed,
+                created_at=pushed, claude=got)
+    base.update(kw)
+    return tam.facts(**base)
+
+
+def reasons(f, mode, now=NOW, **kw):
+    return am.evaluate(f, am.Config(review_mode=mode, **kw), now)["reasons"]
+
+
+class Modes(unittest.TestCase):
+    def test_every_combination_of_states_in_every_mode(self):
+        """The whole decision table, before and after the wait for Codex, against an independent model."""
+        for (c, k), waited in itertools.product(itertools.product(CODEX_STATES, CLAUDE_STATES), (False, True)):
+            f = pr(c, k, pushed=LONG_AGO if waited else PUSHED)
+            codex_ok, claude_ok = c == "done", k in ("done", "minor")
+            expect = {
+                "codex": codex_ok,
+                "both": codex_ok and claude_ok,
+                "claude": claude_ok,
+                "either": k not in ("p1", "running", "unknown") and (codex_ok or (claude_ok and waited)),
+            }
+            for mode, ok in expect.items():
+                self.assertEqual(reasons(f, mode) == [], ok, (mode, c, k, waited, reasons(f, mode)))
+
+    def test_an_open_codex_p1_blocks_every_mode_that_uses_codex(self):
+        for c, k in itertools.product(CODEX_STATES, CLAUDE_STATES):
+            f = pr(c, k, pushed=LONG_AGO, p1_open=1)
+            for mode in ("codex", "either", "both"):
+                self.assertIn("unresolved_p1", reasons(f, mode), (mode, c, k))
+        self.assertEqual(reasons(pr(p1_open=1), "claude"), [])
+        self.assertIn("p1_unknown", reasons(pr("absent", pushed=LONG_AGO, p1_open=None), "either"))
+
+    def test_the_other_conditions_hold_in_every_mode(self):
+        for mode in cr.MODES:
+            for kw, why in (({"ci": "pending"}, "ci_pending"), ({"labels": ["hold"]}, "hold_label"), ({"labels": ["risk:L3"]}, "tier_l3"),
+                            ({"draft": True}, "pr_draft"), ({"mergeable": False}, None), ({"body": "- [ ] decide"}, "open_decision_items")):
+                got = reasons(pr(pushed=LONG_AGO, **kw), mode)
+                self.assertTrue(got, (mode, kw))
+                if why:
+                    self.assertIn(why, got, mode)
+
+    def test_the_default_mode_ignores_every_claude_state(self):
+        self.assertEqual(am.Config().review_mode, "codex")
+        for c, k in itertools.product(CODEX_STATES, CLAUDE_STATES):
+            f = pr(c, k)
+            plain = {x: v for x, v in f.items() if x != "claude"}
+            want = [] if CODEX_STATES[c][1] is None else [CODEX_STATES[c][1]]
+            self.assertEqual(am.evaluate(f, am.Config()), am.evaluate(plain, am.Config()))
+            self.assertEqual(reasons(plain, ""), want, c)
+
+    def test_absent_claude_facts_fail_closed(self):
+        f = {x: v for x, v in pr().items() if x != "claude"}
+        for mode in ("either", "both", "claude"):
+            self.assertEqual(reasons(f, mode), ["claude_review_unknown", "review_rounds_unknown"])
+
+    def test_every_reason_is_in_the_closed_set(self):
+        for c, k, mode in itertools.product(CODEX_STATES, CLAUDE_STATES, cr.MODES):
+            self.assertLessEqual(set(reasons(pr(c, k, p1_open=1), mode, block_on="any")), am.REASONS)
+
+    def test_config(self):
+        for bad in ("Either", "any", "codex,claude", "none"):
+            with self.assertRaises(am.ConfigError):
+                am.Config(review_mode=bad)
+            with self.assertRaises(sweep.ConfigError):
+                tsw.cfg(review_mode=bad)
+        for bad in ("-1", "1441", "60.5", "1e3", "x", "99999"):
+            with self.assertRaises(am.ConfigError):
+                am.Config(either_wait_minutes=bad)
+        self.assertEqual([am.Config(either_wait_minutes=v).either_wait_minutes for v in (None, "", "0", "1440", 5)], [60, 60, 0, 1440, 5])
+
+
+class Either(unittest.TestCase):
+    def test_codex_done_waits_for_a_running_claude_however_long_it_takes(self):
+        for pushed in (PUSHED, LONG_AGO, NOW - 24 * H):
+            self.assertEqual(reasons(pr("done", "running", pushed=pushed), "either"), ["claude_review_in_progress"])
+
+    def test_codex_done_does_not_wait_for_a_claude_that_failed_or_never_ran(self):
+        for k in ("failed", "missing", "untrusted"):
+            self.assertEqual(reasons(pr("done", k), "either"), [], k)
+
+    def test_claude_done_waits_for_codex_and_then_lands(self):
+        for c in ("running", "failed", "stale", "absent"):
+            f = pr(c, "done", pushed=NOW - 60 * M)
+            self.assertEqual(reasons(f, "either", now=NOW - 1), ["codex_review_wait"], c)
+            self.assertEqual(reasons(f, "either", now=NOW), [], c)
+
+    def test_codex_that_finishes_inside_the_wait_decides_at_once(self):
+        self.assertEqual(reasons(pr("absent"), "either"), ["codex_review_wait"])
+        self.assertEqual(reasons(pr("done"), "either"), [])
+        self.assertEqual(reasons(pr("done", p1_open=1), "either"), ["unresolved_p1"])
+
+    def test_a_late_codex_p1_blocks_until_it_is_resolved(self):
+        self.assertEqual(reasons(pr("absent", pushed=LONG_AGO, p1_open=1), "either"), ["unresolved_p1"])
+
+    def test_a_late_claude_p1_blocks_a_pr_that_codex_passed(self):
+        self.assertEqual(reasons(pr("done", "running"), "either"), ["claude_review_in_progress"])
+        self.assertEqual(reasons(pr("done", "p1"), "either"), ["claude_unresolved_p1"])
+
+    def test_a_claude_p1_of_an_earlier_head_blocks_until_claude_reviews_again(self):
+        for status in (cr.FAILED, cr.MISSING, cr.IN_PROGRESS):
+            f = pr("done", claude=claude(status, p1=True, commits=[OLD]))
+            self.assertIn("claude_unresolved_p1", reasons(f, "either"), status)
+
+    def test_the_wait_starts_at_the_latest_known_time_and_unknown_never_ends(self):
+        old = NOW - 9 * H
+        for key in ("head_pushed_at", "created_at"):
+            self.assertEqual(reasons(pr("absent", pushed=old, **{key: PUSHED}), "either"), ["codex_review_wait"], key)
+            self.assertEqual(reasons(pr("absent", pushed=old, **{key: None}), "either"), ["codex_review_wait"], key)
+        # an old commit that is pushed later keeps its old commit time; the Claude run shows the push
+        self.assertEqual(reasons(pr("absent", pushed=old, claude=claude(since=PUSHED)), "either"), ["codex_review_wait"])
+        self.assertEqual(reasons(pr("absent", pushed=old), "either", now=None), ["codex_review_wait"])
+
+    def test_a_wait_of_zero(self):
+        self.assertEqual(reasons(pr("absent", pushed=NOW), "either", either_wait_minutes="0"), [])
+
+    def test_untrusted_claude_cannot_land_alone_but_its_p1_blocks(self):
+        self.assertEqual(reasons(pr("absent", "untrusted", pushed=LONG_AGO), "either"), ["no_codex_review", "claude_review_untrusted"])
+        f = pr("done", claude=claude(findings=cr.P1, untrusted=True))
+        self.assertEqual(reasons(f, "either"), ["claude_unresolved_p1"])
+
+    def test_block_on_any(self):
+        self.assertEqual(reasons(pr("done", "minor"), "either", block_on="any"), ["claude_unresolved_findings"])
+        self.assertEqual(reasons(pr("absent", "done", pushed=LONG_AGO), "either", block_on="any"), [])
+        f = pr("done", comments=codex(unresolved=True))
+        self.assertEqual(reasons(f, "either", block_on="any"), ["unresolved_findings"])
+        self.assertEqual(reasons(f, "claude", block_on="any"), [])
+        self.assertEqual(reasons(pr("done", "failed"), "either", block_on="any"), [])
+
+
+class Rounds(unittest.TestCase):
+    A, B, C = "1" * 40, "2" * 40, "3" * 40
+
+    def test_which_reviews_count(self):
+        f = pr(reviewed=[self.A[:10], HEAD], claude=claude(commits=[self.A, self.B, self.C, HEAD]))
+        want = {"codex": 2, "either": 4, "both": 4, "claude": 4}
+        for mode, n in want.items():
+            v = am.evaluate(f, am.Config(review_mode=mode), NOW)
+            self.assertEqual(v["rounds"], n, mode)
+            self.assertEqual("over_round_cap" in v["reasons"], n > 3, mode)
+
+    def test_an_incomplete_codex_history_holds_every_mode_but_claude(self):
+        f = pr(reviewed_complete=False)
+        for mode in ("codex", "either", "both"):
+            self.assertEqual(reasons(f, mode), ["review_rounds_unknown"])
+        self.assertEqual(reasons(f, "claude"), [])
+
+
+def run(rid=1, sha=HEAD, at=PUSHED, status="completed", conclusion="success", **kw):
+    r = {"id": rid, "path": cr.WORKFLOW_PATH, "event": "pull_request", "head_branch": "feature", "head_sha": sha,
+         "status": status, "conclusion": conclusion, "run_attempt": 1, "created_at": iso(at),
+         "head_repository": {"full_name": REPO}}
+    r.update(kw)
+    return r
+
+
+def job(result=cr.NONE, at=NOW - 5 * M, **kw):
+    steps = [{"name": "Post the review comment", "conclusion": "success"}]
+    steps += [{"name": n, "conclusion": "success" if v == result else "skipped"} for n, v in cr.RESULT_STEPS.items()]
+    j = {"name": cr.JOB_NAME, "status": "completed", "conclusion": "success", "completed_at": iso(at), "steps": steps}
+    j.update(kw)
+    return j
+
+
+class Gather(unittest.TestCase):
+    def gather(self, runs, jobs=None, **kw):
+        self.calls = []
+
+        def api_get(path):
+            self.calls.append(path)
+            if "/actions/workflows/" in path:
+                if isinstance(runs, Exception):
+                    raise runs
+                return {"workflow_runs": runs}
+            got = (jobs or {})[int(path.split("/runs/")[1].split("/")[0])]
+            if isinstance(got, Exception):
+                raise got
+            return {"jobs": got}
+
+        f = dict(head_sha=HEAD, head_ref="feature", created_at=NOW - 9 * H, files=["src/a.py"], previous_files=[])
+        f.update(kw)
+        return cr.gather(api_get, REPO, f)
+
+    def state(self, *a, **kw):
+        g = self.gather(*a, **kw)
+        return g["status"], g["findings"], g["p1"]
+
+    def test_the_three_results(self):
+        for result in (cr.NONE, cr.NO_P1, cr.P1):
+            self.assertEqual(self.state([run()], {1: [job(result)]}), (cr.REVIEWED, result, result == cr.P1))
+
+    def test_no_review_failed_and_running(self):
+        self.assertEqual(self.state([]), (cr.MISSING, None, False))
+        self.assertEqual(self.state(ApiError("x", status=404)), (cr.MISSING, None, False))
+        self.assertEqual(self.state([run()], {1: [job(None)]}), (cr.FAILED, None, False))  # green job, no result step
+        self.assertEqual(self.state([run(conclusion="cancelled")], {1: [job(conclusion="cancelled")]}), (cr.FAILED, None, False))
+        self.assertEqual(self.state([run(status="queued", conclusion=None)], {1: []}), (cr.IN_PROGRESS, None, False))
+
+    def test_a_skipped_run_is_no_review_and_costs_no_call(self):
+        self.assertEqual(self.state([run(conclusion="skipped")]), (cr.MISSING, None, False))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_review_of_an_older_head_does_not_count_but_its_p1_stays(self):
+        self.assertEqual(self.state([run(sha=OLD)], {1: [job()]}), (cr.MISSING, None, False))
+        self.assertEqual(self.state([run(sha=OLD)], {1: [job(cr.P1)]}), (cr.MISSING, None, True))
+        both = [run(2), run(1, sha=OLD)]
+        self.assertEqual(self.state(both, {1: [job(cr.P1, at=NOW - H)], 2: [job()]}), (cr.REVIEWED, cr.NONE, False))
+        # the old head's result may even end later: the live head decides
+        self.assertEqual(self.state(both, {1: [job(cr.P1, at=NOW)], 2: [job(at=NOW - H)]}), (cr.REVIEWED, cr.NONE, False))
+
+    def test_a_short_or_similar_sha_is_not_the_live_head(self):
+        self.assertEqual(self.state([run(sha=HEAD[:-1] + "0")], {1: [job()]})[0], cr.MISSING)
+        self.assertEqual(self.state([run(sha=HEAD[:12])], {1: [job()]})[0], cr.UNKNOWN)
+
+    def test_the_newest_attempt_with_a_result_decides(self):
+        self.assertEqual(self.state([run(run_attempt=2)], {1: [job(cr.P1, at=NOW - H), job(None)]}), (cr.REVIEWED, cr.P1, True))
+        self.assertEqual(self.state([run(run_attempt=2)], {1: [job(cr.P1, at=NOW - H), job()]}), (cr.REVIEWED, cr.NONE, False))
+        self.assertTrue(any("filter=all" in c for c in self.calls))
+        # a re-run that has not ended: its result may differ, and the earlier P1 still holds
+        self.assertEqual(self.state([run(status="in_progress", run_attempt=2)], {1: [job(cr.P1)]}), (cr.IN_PROGRESS, cr.P1, True))
+
+    def test_forged_runs_and_jobs_do_not_count(self):
+        for kw in ({"path": ".github/workflows/other.yml"}, {"event": "workflow_dispatch"}, {"event": "push"},
+                   {"head_branch": "other"}, {"head_repository": {"full_name": "mallory/widgets"}}, {"head_repository": None},
+                   {"at": NOW - 10 * H}):
+            self.assertEqual(self.state([run(**kw)], {1: [job()]})[0], cr.MISSING, kw)
+        for kw in ({"name": "other"}, {"conclusion": "failure"}, {"status": "in_progress"}):
+            self.assertEqual(self.state([run()], {1: [job(**kw)]})[0], cr.FAILED, kw)
+
+    def test_no_comment_or_check_run_is_ever_read(self):
+        self.gather([run()], {1: [job()]})
+        self.assertTrue(self.calls)
+        for path in self.calls:
+            self.assertTrue(path.startswith("/repos/%s/actions/" % REPO), path)
+
+    def test_a_pr_that_changes_a_workflow_or_an_action_is_untrusted(self):
+        for kw in ({"files": [".github/workflows/x.yml"]}, {"files": [".GitHub/Workflows/x.yml"]}, {"files": [".github/actions/a/action.yml"]},
+                   {"previous_files": [".github/workflows/claude-pr-review.yml"]}):
+            self.assertTrue(self.gather([run()], {1: [job()]}, **kw)["untrusted"], kw)
+        self.assertFalse(self.gather([run()], {1: [job()]}, files=["docs/.github/workflows/x.yml"])["untrusted"])
+
+    def test_unreadable_or_odd_payloads_are_unknown(self):
+        two = job()
+        two["steps"] = [{"name": n, "conclusion": "success"} for n in cr.RESULT_STEPS]
+        cases = [(ApiError("x"), {}), ([run()], {1: ApiError("x")}), ([None], {}), ([run(created_at=None)], {}), ([run(id="1")], {}),
+                 ([run()], {1: [None]}), ([run()], {1: [two]}), ([run()], {1: [job(steps=None)]}), ([run()], {1: [job(completed_at="x")]})]
+        for runs, jobs in cases:
+            self.assertEqual(self.state(runs, jobs), (cr.UNKNOWN, None, None), (runs, jobs))
+        for kw in ({"head_sha": None}, {"head_ref": None}, {"head_ref": ""}, {"created_at": None}, {"files": None}):
+            self.assertEqual(self.gather([run()], {1: [job()]}, **kw)["status"], cr.UNKNOWN, kw)
+
+    def test_the_branch_name_is_quoted_in_the_query(self):
+        self.gather([], head_ref="a&event=push#x")
+        self.assertIn("branch=a%26event%3Dpush%23x", self.calls[0])
+
+    def test_attach_reads_nothing_when_the_gate_would_not_merge_or_the_mode_is_codex(self):
+        def boom(path):
+            raise AssertionError(path)
+        ok = dict(pr_state="open", draft=False, from_fork=False, author=tam.HUMAN)
+        for mode, kw in (("codex", {}), ("either", {"pr_state": "closed"}), ("either", {"draft": True}), ("either", {"from_fork": True}),
+                         ("either", {"author": tam.BOT})):
+            f = dict(ok, **kw)
+            cr.attach(boom, REPO, f, mode)
+            self.assertNotIn("claude", f)
+
+
+class AutoMergeEndToEnd(unittest.TestCase):
+    RUNS = "/repos/%s/actions/workflows/claude-pr-review.yml/runs" % REPO
+
+    def setUp(self):
+        self.gh = tam.FakeGitHub()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def add(self, runs, jobs, comments=None, files=("src/cart.py",)):
+        self.gh.add_pr(1, list(files))
+        if comments is not None:
+            self.gh.routes["/repos/%s/issues/1/comments" % REPO] = comments
+        self.gh.routes[self.RUNS] = {"workflow_runs": runs}
+        for rid, items in jobs.items():
+            self.gh.routes["/repos/%s/actions/runs/%d/jobs" % (REPO, rid)] = {"jobs": items}
+
+    def result(self, mode=None, now=NOW, **kw):
+        if mode is not None:
+            kw["REVIEW_LOOP_REVIEW_MODE"] = mode
+        out = io.StringIO()
+        summary = os.path.join(self.tmp.name, "s.md")
+        with contextlib.redirect_stdout(out):
+            self.rc = run_gate.main(["auto-merge"], env=tam.env(GITHUB_STEP_SUMMARY=summary, **kw), http=self.gh, clock=lambda: now)
+        self.out = out.getvalue()
+        got = [l.rsplit("result=", 1)[1] for l in self.out.splitlines() if " pr=1 head=" in l]
+        return got[0] if got else None
+
+    def test_either_lands_on_claude_alone_after_the_wait(self):
+        self.add([run()], {1: [job(cr.NO_P1)]}, comments=[])
+        self.assertEqual(self.result("either"), "skip:codex_review_wait")
+        self.assertEqual(self.gh.puts, [])
+        self.assertEqual(self.result("either", now=PUSHED + 60 * M), "merged")
+        text = json.dumps(self.gh.posts)
+        self.assertIn("review mode: `either`; Codex review: not completed on this head", text)
+        self.assertIn("Claude review: completed on this head, no P1", text)
+
+    def test_a_forged_comment_or_check_does_not_replace_a_review(self):
+        forged = [{"user": {"login": "github-actions[bot]"}, "node_id": "IC_f", "body": "<!-- claude-pr-review-trial -->\n## P1 0 head `%s`" % HEAD}]
+        self.add([], {}, comments=forged)
+        self.gh.routes["/repos/%s/commits/%s/check-runs" % (REPO, HEAD)]["check_runs"].append(
+            {"id": 9, "name": "claude-pr-review", "status": "completed", "conclusion": "success", "started_at": iso(PUSHED)})
+        for mode, why in (("either", "no_codex_review"), ("both", "no_codex_review"), ("claude", "no_claude_review")):
+            self.assertEqual(self.result(mode, now=NOW + 9 * H), "skip:" + why, mode)
+
+    def test_a_workflow_change_cannot_approve_itself(self):
+        self.add([run()], {1: [job()]}, comments=[], files=[".github/workflows/claude-pr-review.yml"])
+        for mode in ("either", "claude"):
+            self.assertTrue(self.result(mode, now=NOW + 9 * H, REVIEW_LOOP_MERGE_L3="true").startswith("skip:"), mode)
+
+    def test_each_mode_with_a_claude_p1(self):
+        for mode, want in (("either", "skip:claude_unresolved_p1"), ("both", "skip:claude_unresolved_p1"),
+                           ("claude", "skip:claude_unresolved_p1"), ("codex", "merged")):
+            self.gh = tam.FakeGitHub()
+            self.add([run()], {1: [job(cr.P1)]})
+            self.assertEqual(self.result(mode), want)
+
+    def test_unreadable_runs_block(self):
+        self.add([run()], {1: [job()]})
+        self.gh.fail[("GET", self.RUNS)] = 500
+        for mode in ("either", "both", "claude"):
+            self.assertEqual(self.result(mode), "skip:claude_review_unknown", mode)
+
+    def test_the_default_mode_makes_no_new_call(self):
+        self.add([run()], {1: [job(cr.P1)]})
+        self.assertEqual(self.result(), "merged")
+        self.assertFalse([p for _m, p in self.gh.calls if "claude-pr-review" in p or p.endswith("filter=all")])
+        self.assertIn("Codex review: completed on this head; review rounds: 1", json.dumps(self.gh.posts))
+
+    def test_a_bad_mode_is_a_configuration_error(self):
+        self.add([run()], {1: [job()]})
+        for kw in ({"REVIEW_LOOP_REVIEW_MODE": "any"}, {"REVIEW_LOOP_EITHER_WAIT_MINUTES": "soon"}):
+            self.assertIsNone(self.result(**kw))
+            self.assertEqual(self.rc, 2)
+        self.assertEqual(self.gh.puts, [])
+
+
+class SweepModes(unittest.TestCase):
+    """The sweep must not ask anyone to land a PR that the auto-merge job holds, or ask Codex when it is not used."""
+
+    def f(self, c=None, codex_done=True, **kw):
+        base = dict(created_at=NOW - 9 * H, claude=c or claude(commits=[tsw.HEAD], at=NOW - 5 * H, since=NOW - 6 * H), reviewed_now=[tsw.HEAD])
+        if not codex_done:
+            base.update(marker=None, marker_updated_at=None, reviewed=[], reviewed_now=[])
+        base.update(kw)
+        return tsw.facts(**base)
+
+    def types(self, f, mode):
+        return tsw.types(f, tsw.cfg(review_mode=mode))
+
+    def test_both_done_is_ready_in_every_mode(self):
+        for mode in cr.MODES:
+            self.assertEqual(self.types(self.f(), mode), ["ready_unmerged"], mode)
+
+    def test_codex_absent(self):
+        f = self.f(codex_done=False)
+        for mode, want in (("codex", ["codex_request", "codex_unresponsive"]), ("both", ["codex_request", "codex_unresponsive"]),
+                           ("either", ["ready_unmerged"]), ("claude", ["ready_unmerged"])):
+            self.assertEqual(self.types(f, mode), want, mode)
+
+    def test_codex_absent_without_the_split_review_list(self):
+        f = self.f(codex_done=False)
+        del f["reviewed_now"]
+        self.assertEqual(self.types(f, "both"), ["codex_request", "codex_unresponsive"])
+
+    def test_claude_p1(self):
+        f = self.f(claude(findings=cr.P1, at=NOW - 5 * H, commits=[tsw.HEAD]))
+        for mode in ("either", "both", "claude"):
+            self.assertEqual(self.types(f, mode), ["claude_p1_open"], mode)
+        self.assertEqual(self.types(f, "codex"), ["ready_unmerged"])
+
+    def test_claude_p1_at_the_round_cap_goes_to_a_human(self):
+        commits = ["1" * 40, "2" * 40, tsw.HEAD]
+        f = self.f(claude(findings=cr.P1, at=NOW - 5 * H, commits=commits))
+        for mode in ("either", "both", "claude"):
+            self.assertEqual(self.types(f, mode), ["round_cap_p1"], mode)
+
+    def test_claude_not_done(self):
+        for status in (cr.FAILED, cr.MISSING, cr.IN_PROGRESS, cr.UNKNOWN):
+            f = self.f(claude(status, since=None))
+            for mode in ("both", "claude"):
+                self.assertEqual(self.types(f, mode), ["claude_review_missing"], (mode, status))
+            want = ["ready_unmerged"] if status in (cr.FAILED, cr.MISSING) else []
+            self.assertEqual(self.types(f, "either"), want, status)
+
+    def test_the_default_payload_keeps_its_keys(self):
+        f = self.f()
+        plain = {k: v for k, v in f.items() if k != "claude"}
+        self.assertEqual(tsw.planned(f), tsw.planned(plain))
+        self.assertNotIn("claude", tsw.planned(f))
+        self.assertEqual(tsw.planned(f, tsw.cfg(review_mode="either"))["claude"], {"status": "reviewed", "p1": False, "untrusted": False})
+
+
+if __name__ == "__main__":
+    unittest.main()

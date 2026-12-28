@@ -12,7 +12,8 @@
 | 架构泄露 | 公开内容只有 workflow 骨架、签名方案和 gate 入口路径约定；判断逻辑、接收端、组织与成员名称不在本 repo。 |
 | sweep 成环或刷屏 | sweep 只读 PR、只写 commit status（不触发 workflow），从不留言或重触发 Codex／CI；每个 head 每类事件有次数上限，`escalate` 与 `codex_request` 每个 head 一次；每次运行最多 `max_events` 个。 |
 | PR 内容伪造 sweep 输入 | Codex 状态标记、回执与 P1 只认 `chatgpt-codex-connector[bot]` 写的内容；其他人能影响的只有「最近一次 `@codex review` 的时间」（只会推迟 `codex_request`）；等级只能用标签调低（加标签需要 repo 写权限），正文只能调高，改动 `.github/workflows/` 的 PR 一律 L3。 |
-| 自动合并放过高风险改动 | 只有不是 L3 的 PR 会被合并；L3 由路径规则（`path_rules.json` 加调用方 `l3_paths`，按新旧路径、不分大小写）、`risk:L3` 标签或 `risk_tier: L3` 决定，标签调不低路径 L3；合并判断不读本 job 写的标签，手工加 `auto-merge` 无效，审批标签与 hold 标签只会挡住合并。另需 CI 绿、Codex 审完当前 head、P1 为 0、无未勾选任务项；合并钉住评估时的 head SHA。 |
+| 自动合并放过高风险改动 | 只有不是 L3 的 PR 会被合并；L3 由路径规则（`path_rules.json` 加调用方 `l3_paths`，按新旧路径、不分大小写）、`risk:L3` 标签或 `risk_tier: L3` 决定，标签调不低路径 L3；合并判断不读本 job 写的标签，手工加 `auto-merge` 无效，审批标签与 hold 标签只会挡住合并。另需 CI 绿、当前 head 已按 `review_mode` 审完（默认：Codex）、P1 为 0、无未勾选任务项；合并钉住评估时的 head SHA。 |
+| 伪造 Claude 的审查结果（`review_mode` 不是 `codex` 时） | 不读留言，也不读 check：两者都能由调用方的任何 workflow 以 `github-actions[bot]` 写出。只读固定路径的 workflow 的 `pull_request` 运行，与固定名称的 job 与步骤的结果；运行的 head 必须是当前 head 的完整 SHA，来源必须是同一 repo 的同一分支。PR 改了 `.github/workflows/` 或 `.github/actions/` 时，结果不算审完。读不到或格式不对时不合并。fork PR 从不合并，它的运行也不算。 |
 | 供应链：所有者账号被盗 | 已钉住的 SHA 不变，攻击者无法改动现有调用方实际运行的模板；但可诱导调用方升级到恶意 SHA。缓解：账号开启 2FA／passkey，升级必须审 diff。 |
 
 ## 必要条件
@@ -35,7 +36,13 @@
 - 自动合并的 `contents: write`、`pull-requests: write`、`issues: write` 让 job 能合并 PR、改标签、建标签、留言，以及在合并后关闭 PR 关联的 issue（只关 GitHub 的 `closingIssuesReferences` 列出的、同一 repo 的 open issue；能在 PR 里写关闭关键字并让 PR 合并的人本来就能让 GitHub 关这些 issue）；只在调用方 repo 内，且没有 secret。路径规则是启发式的：没有列出的高风险目录需要调用方在 `l3_paths` 里加上，否则按一般 PR 处理。
 - `actions: read` 让 job 能读调用方 repo 的 workflow 列表与运行记录（只读）。
 - 残留分支清理（可选 job）的 `contents: write` 让 job 能删除分支；只在调用方 repo 内，且没有 secret。只删已合并 PR 的 head 分支，且分支仍指向合并时的 head（原子 `updateRefs`，`beforeOid` 校验），所以合并后再 push 的提交不会丢。故意保留已合并分支的 repo 不要启用，或给这些分支开启 branch protection。
-- 本 repo 自用的 `claude-pr-review.yml` 会检出 PR head，但不执行其中的代码：Claude 只有 `Read`、`Grep`、`Glob`，且限制在 checkout 内。fork PR 不跑；job 不读任何 secret，用 GitHub 的 OIDC 身份换短期 token；写权限只有 `pull-requests: write`（留言）与 `id-token: write`。能向本 repo 推分支的人可以在 PR 里改这个 workflow，所以这项限制防不住有写权限的人。PR 内容可能影响审查意见，所以该意见不是合并条件。
+- 本 repo 自用的 `claude-pr-review.yml` 会检出 PR head，但不执行其中的代码：Claude 只有 `Read`、`Grep`、`Glob`，且限制在 checkout 内。fork PR 不跑；job 不读任何 secret，用 GitHub 的 OIDC 身份换短期 token；写权限只有 `pull-requests: write`（留言）与 `id-token: write`。能向本 repo 推分支的人可以在 PR 里改这个 workflow，所以这项限制防不住有写权限的人。PR 内容可能影响审查意见（见下一条）。
+- `review_mode` 不是 `codex` 时，Claude 的审查成为合并条件，以下风险仍在：
+  - PR 内容可能误导 Claude，使它不报告 P1（prompt injection）。`REVIEW.md` 从 merge base 读，但代码与 checkout 里的其他文件都来自 PR。`either` 与 `claude` 可能只靠这一次审查合并；`both` 仍需 Codex。L3、CI 与标签的条件不变。
+  - 有 repo 写权限的人可以绕过：例如用同一分支对另一个含恶意 workflow 的 base 开 PR，或删除有 P1 的运行记录。
+  - 改了 PR 的 base 之后，同一 head 先前的审查仍然算。Codex 的审查也是这样。
+  - `either` 在等满 `either_wait_minutes` 之后可以只凭 Claude 合并。Codex 在合并之后才报告的 P1 不会撤销合并。
+  - `claude` 模式不看 Codex 的 P1。
 
 ## 报告问题
 

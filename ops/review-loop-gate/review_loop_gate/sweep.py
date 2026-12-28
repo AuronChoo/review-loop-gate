@@ -14,7 +14,7 @@ go there).
 import hashlib
 import re
 
-from . import body_items, model, risk_paths
+from . import body_items, claude_review, model, risk_paths
 from .dependabot_merge import is_dependabot
 from .marker import FULL_SHA_RE, sha_eq
 
@@ -42,6 +42,9 @@ TYPES = {
     "merge_conflict": (OWNER, REMIND),
     "rebase_required": (OWNER, REMIND),
     "draft_idle": (OWNER, REMIND),
+    # Only with a review_mode that reads the Claude review:
+    "claude_review_missing": (OWNER, REMIND),
+    "claude_p1_open": (OWNER, REMIND),
     "ready_unmerged": (OWNER, REMIND),
     "round_cap_p1": (ESCALATE, ONCE),
     "round_cap_new_head": (ESCALATE, ONCE),
@@ -72,6 +75,11 @@ SUMMARY = {
         " from its base (rebase or merge the base in) and let the review loop run again on the new head"
     ),
     "draft_idle": "draft PR with no activity",
+    "claude_review_missing": (
+        "no finished Claude review counts for the live head and the review mode needs one; read the run of the"
+        " Claude review workflow and run it again, or have a human decide when the PR changes a workflow"
+    ),
+    "claude_p1_open": "the latest Claude review found a P1; fix it and push, or run the review again if it is wrong",
     "ready_unmerged": "Codex done, no unresolved findings, CI green or absent; merge it or say why not",
     "round_cap_p1": "round cap reached and a Codex P1 is still unresolved; needs a human decision",
     "round_cap_new_head": "round cap reached and a new head waits for review; another round needs approval",
@@ -198,7 +206,8 @@ def parse_thresholds(value):
 
 class Config(object):
     def __init__(
-        self, owner, cc=(), supervisor="", approval_tiers="L2,L3", default_tier="L2", thresholds="", l3_paths=""
+        self, owner, cc=(), supervisor="", approval_tiers="L2,L3", default_tier="L2", thresholds="", l3_paths="",
+        review_mode="", either_wait_minutes=None,
     ):
         cc = list(cc or ())
         if not _slug(owner) or not all(_slug(c) for c in cc):
@@ -211,6 +220,11 @@ class Config(object):
         self.approval_tiers = parse_tiers(approval_tiers)
         self.default_tier = parse_tier(default_tier)
         self.t = parse_thresholds(thresholds)
+        try:
+            self.review_mode = claude_review.parse_mode(review_mode)
+            self.either_wait_minutes = claude_review.parse_wait(either_wait_minutes)
+        except claude_review.ConfigError as exc:
+            raise ConfigError(str(exc)) from None
         try:
             self.rules = risk_paths.ruleset(l3_paths)
         except risk_paths.ConfigError as exc:
@@ -421,7 +435,7 @@ def classify(f, now, cfg):
         replaced.add(_DEPENDABOT_REPLACES["dependabot_ci_failed"])
     if flags.get("conflicted"):
         replaced.add(_DEPENDABOT_REPLACES["dependabot_conflicted"])
-    review = [c for c in _review_candidates(f, now, cfg) if c[0] not in replaced]
+    review = [c for c in _mode_candidates(f, now, cfg) if c[0] not in replaced]
     tripped = tripped_breakers(f, cfg)
     if tripped or fired_breakers(f, cfg):
         age = _age(now, f.get("head_pushed_at")) or 0
@@ -469,6 +483,56 @@ def base_overlap_files(f):
     if not _count(behind) or behind == 0 or not isinstance(overlap, list):
         return []
     return [p for p in overlap if isinstance(p, str)]
+
+
+_LANDING = ("ready_unmerged", "approval_needed", "round_cap_reached")
+_ASK_CODEX = ("codex_request", "codex_unresponsive")
+
+
+def _mode_candidates(f, now, cfg):
+    """_review_candidates for the caller's review_mode. Mode codex (the default) changes nothing.
+
+    Where the Claude review alone may land the PR (mode claude, or either after the wait for Codex), it takes
+    the place of the Codex marker, so the CI, conflict and landing reminders keep working without Codex.
+    While the auto-merge job holds the PR for the Claude review, nothing asks the owner to land it.
+    """
+    mode = cfg.review_mode
+    if mode == claude_review.CODEX or f.get("draft") is not False or is_dependabot(f.get("author")):
+        return _review_candidates(f, now, cfg)
+    claude = claude_review.claude_facts(f)
+    why = claude_review.missing_reason(claude)
+    g = dict(f)
+    if g.get("reviewed_now") is None:  # "Codex finished the head" must not come from the Claude commits below
+        g["reviewed_now"] = list(f.get("reviewed") or [])
+    g["reviewed"], g["reviewed_complete"] = claude_review.rounds(f, mode)
+    only_claude = mode == claude_review.CLAUDE
+    if only_claude:
+        g["p1_open"] = 0
+    alone = why is None and not _head_review(f)[4] and claude_review.waited(f, now, cfg.either_wait_minutes)
+    if only_claude or (mode == claude_review.EITHER and alone):
+        done = {"commit_sha": f["head_sha"], "status": "completed", "has_unresolved_findings": False}
+        g.update(marker=done if why is None else None, marker_updated_at=claude["at"], reviewed_now=[])
+    out = _review_candidates(g, now, cfg)
+    if only_claude:
+        out = [c for c in out if c[0] not in _ASK_CODEX]
+    required = mode in (claude_review.BOTH, claude_review.CLAUDE)
+    waiting = why in ("claude_review_in_progress", "claude_review_unknown")
+    if claude["p1"] is not True and not (why is not None and (required or waiting)):
+        return out
+    out = [c for c in out if c[0] not in _LANDING]
+    if claude["p1"] is True:
+        age = _age(now, claude["at"])
+        capped = rounds_of(g["reviewed"]) >= ROUND_CAPS[f["tier"]]
+        if capped and not any(c[0] in ROUND_CAP_TYPES for c in out):
+            out.append(("round_cap_p1", age))
+        elif not capped and age is not None and age >= cfg.t["findings_hours"] * 3600:
+            out.append(("claude_p1_open", age))
+    elif required and not any(c[0] == "round_cap_new_head" for c in out):
+        starts = [x for x in (f.get("head_pushed_at"), claude["since"]) if isinstance(x, (int, float))]
+        age = _age(now, max(starts)) if starts else None
+        if age is not None and age >= cfg.t["codex_wait_minutes"] * 60:
+            out.append(("claude_review_missing", age))
+    return out
 
 
 def _review_candidates(f, now, cfg):
@@ -617,7 +681,10 @@ def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None, breaker
         shared = base_overlap_files(f)
         more = " and %d more" % (len(shared) - 5) if len(shared) > 5 else ""
         text += " (behind by %d; shared files: %s%s)" % (f["behind_by"], ", ".join(shared[:5]), more)
-    return {
+    claude = f.get("claude") if cfg.review_mode != claude_review.CODEX else None
+    if kind == "round_cap_p1" and claude and claude["p1"] is True:
+        text += " (a P1 of the Claude review)"
+    event = {
         "schema": SCHEMA,
         "event_id": event_id(repo, f["pr"], head, kind, slot, attempt),
         "source": SOURCE,
@@ -633,7 +700,7 @@ def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None, breaker
         "cc": list(cfg.cc),
         "supervisor": cfg.supervisor,
         "tier": "L%d" % tier if isinstance(tier, int) else None,
-        "rounds": rounds_of(f.get("reviewed")),
+        "rounds": rounds_of(claude_review.rounds(f, cfg.review_mode)[0]),
         "round_cap": ROUND_CAPS.get(tier),
         "p1_open": int(f.get("p1_open") or 0),
         "ci": f.get("ci"),
@@ -645,6 +712,10 @@ def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None, breaker
         "attempt": int(attempt) + 1,
         "summary": "%s #%d @ %s: %s." % (repo, f["pr"], head[:12], text),
     }
+    if claude:  # only with a review_mode that reads it, so the default payload keeps its keys
+        event["review_mode"] = cfg.review_mode
+        event["claude"] = {"status": claude["status"], "p1": claude["p1"], "untrusted": claude["untrusted"]}
+    return event
 
 
 def plan_pr(f, now, cfg, repo):

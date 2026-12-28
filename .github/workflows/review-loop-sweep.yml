@@ -46,6 +46,14 @@ on:
         description: Optional overrides, key=int pairs separated by commas (see README).
         type: string
         default: ""
+      review_mode:
+        description: 'Whose review counts for a merge: codex, either, both or claude. claude, both and either read the runs of the caller''s claude-pr-review.yml. See README (Review mode).'
+        type: string
+        default: codex
+      either_wait_minutes:
+        description: 'review_mode either: minutes that Codex gets for a head before a Claude review alone counts (0..1440).'
+        type: number
+        default: 60
       own_workflows:
         description: Comma-separated workflow names of the review loop itself; never counted as CI.
         type: string
@@ -147,6 +155,8 @@ jobs:
           REVIEW_LOOP_APPROVAL_TIERS: ${{ inputs.approval_tiers }}
           REVIEW_LOOP_DEFAULT_TIER: ${{ inputs.default_tier }}
           REVIEW_LOOP_L3_PATHS: ${{ inputs.l3_paths }}
+          REVIEW_LOOP_REVIEW_MODE: ${{ inputs.review_mode }}
+          REVIEW_LOOP_EITHER_WAIT_MINUTES: ${{ inputs.either_wait_minutes }}
           REVIEW_LOOP_THRESHOLDS: ${{ inputs.thresholds }}
           REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
         run: /usr/bin/python3 -I -S -B gate/ops/review-loop-gate/run_gate.py sweep-plan --out "$RUNNER_TEMP/review-loop-sweep-plan.json"

@@ -669,6 +669,7 @@ class Publishable(unittest.TestCase):
         "ops/review-loop-gate/review_loop_gate/auto_merge.py",
         "ops/review-loop-gate/review_loop_gate/risk_paths.py",
         "ops/review-loop-gate/review_loop_gate/linked_issues.py",
+        "ops/review-loop-gate/review_loop_gate/claude_review.py",
         "ops/review-loop-gate/review_loop_gate/path_rules.json",
     ]
     FILES = RUNTIME + [
