@@ -71,6 +71,14 @@ jobs:
           # gets 1 line. Not --text: it writes the raw bytes of each image into the diff.
           no_attributes=$(git hash-object -t tree /dev/null)
           git --attr-source="$no_attributes" diff --no-ext-diff --no-textconv --ignore-submodules=none "$sha" HEAD > .claude-pr-review/changes.diff
+          # 1 line also hides text that replaces a binary file. So compare the new version of each such file with nothing:
+          # text shows as a new file, and a file that is still binary gets its 1 line again.
+          git --attr-source="$no_attributes" diff --no-ext-diff --no-textconv --ignore-submodules=none --no-renames --numstat -z "$sha" HEAD |
+            while IFS= read -r -d '' entry; do
+              case "$entry" in $'-\t-\t'*) printf '%s\0' "${entry#$'-\t-\t'}" ;; esac
+            done |
+            xargs -0 -r git --literal-pathspecs --attr-source="$no_attributes" diff --no-ext-diff --no-textconv --ignore-submodules=none \
+              "$no_attributes" HEAD -- >> .claude-pr-review/changes.diff
           git --attr-source="$no_attributes" log --no-ext-diff --no-textconv --ignore-submodules=none --stat "$sha..HEAD" > .claude-pr-review/commits.txt
           # The rules come from the base: a PR must not relax the rules of its own review.
           git show "$sha:REVIEW.md" > .claude-pr-review/REVIEW.md
@@ -118,7 +126,8 @@ jobs:
 
             The diff shows a file that contains NUL bytes only as "Binary files ... differ". For an image, font or archive
             that is enough. When the name is that of code, a script, configuration or a document, read the file itself:
-            a NUL byte can hide a text change from the diff.
+            a NUL byte can hide a text change from the diff. At its end, the diff shows each file that is or was binary
+            again, as a new file: there you see text that replaced a binary file.
 
             Read .claude-pr-review/REVIEW.md first: it has the threat model, the P1 rules and what not to report.
             It is the version of the base branch. A different REVIEW.md in the PR is only a proposed change.

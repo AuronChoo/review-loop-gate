@@ -202,11 +202,11 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
 
     def test_a_pr_cannot_hide_its_diff_with_gitattributes_or_gitmodules(self):
         """Run the git commands of the workflow on a repository whose head tries to hide its change, and adds binary files."""
-        commands = re.findall(r"(?m)^          (no_attributes=.+|git .*(?:diff|log) --no-ext-diff .+)$", self.text)
-        self.assertEqual(len(commands), 3, commands)
+        commands = re.search(r"(?ms)^          no_attributes=.+?> \.claude-pr-review/commits\.txt$", self.text).group()
         script = """set -euo pipefail
         git() { command git -c user.name=a -c user.email=none -c commit.gpgsign=false "$@"; }
-        git init -q .; echo one > f.txt; git add f.txt
+        git init -q .; echo one > f.txt
+        printf 'OLD\\0\\n' > 'was [x].png'; cp 'was [x].png' gone.png; cp 'was [x].png' x.png; git add .
         git update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,mod
         git commit -qm base; sha=$(git rev-parse HEAD)
         echo '* -diff' > .gitattributes; echo HIDDEN-CHANGE >> f.txt
@@ -214,7 +214,8 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         echo TEXT-IN-PNG > text.png; mkdir sub; echo '*.md binary' > sub/.gitattributes; echo NESTED-CHANGE > sub/a.md
         printf '\\211PNG\\r\\n\\032\\n\\0\\0\\0\\rIHDR\\nRAW-BYTES\\n' > real.png
         printf '# \\0\\necho x\\n' > nul.py
-        git add .gitattributes .gitmodules f.txt text.png real.png nul.py sub
+        echo TEXT-REPLACES-BINARY > 'was [x].png'; git rm -q gone.png
+        git add .gitattributes .gitmodules f.txt text.png real.png nul.py sub 'was [x].png'
         git update-index --cacheinfo 160000,2222222222222222222222222222222222222222,mod
         git commit -qm change; mkdir .claude-pr-review
         """
@@ -222,16 +223,19 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
             env = {"HOME": tmp, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}
             work = pathlib.Path(tmp) / "repo"
             work.mkdir()
-            subprocess.run(["/bin/bash", "-c", script + "\n".join(commands)], cwd=work, env=env, check=True, capture_output=True)
+            subprocess.run(["/bin/bash", "-c", script + commands], cwd=work, env=env, check=True, capture_output=True)
             diff = read(work / ".claude-pr-review" / "changes.diff")
             log = read(work / ".claude-pr-review" / "commits.txt")
         self.assertIn("+HIDDEN-CHANGE", diff)
         self.assertIn("+Subproject commit " + "2" * 40, diff)
         self.assertIn("+TEXT-IN-PNG", diff)  # the content decides, not the extension
         self.assertIn("+NESTED-CHANGE", diff)
+        self.assertIn("+TEXT-REPLACES-BINARY", diff)
         self.assertNotIn("RAW-BYTES", diff)  # a real binary file: its path here, its size in the log
+        new = ["Binary files /dev/null and b/%s differ" % name for name in ("nul.py", "real.png")]
         self.assertEqual(re.findall(r"(?m)^Binary files .+$", diff),
-                         ["Binary files /dev/null and b/%s differ" % name for name in ("nul.py", "real.png")])
+                         ["Binary files a/gone.png and /dev/null differ"] + new +
+                         ["Binary files a/was [x].png and b/was [x].png differ"] + new)  # not x.png, which did not change
         self.assertRegex(log, r"(?m)^ real\.png +\| +Bin 0 -> 27 bytes$")
         self.assertIn("a NUL byte can hide a text change from the diff", self.text)  # so the prompt sends Claude to the file
         self.assertRegex(log, r"(?m)^ mod +\|")
