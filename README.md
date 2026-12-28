@@ -27,6 +27,8 @@
 | `ops/review-loop-gate/` | gate 运行代码（`run_gate.py` 与 `review_loop_gate/`，只用 Python 标准库） |
 | `tests/` | 运行代码的单元测试，加 workflow 与示例的文本契约测试 |
 | `.github/workflows/tests.yml` | 在 PR 与 `main` 上跑 `tests/`（只读，不用 secret） |
+| `.github/workflows/claude-pr-review.yml` | 本 repo 自用（调用方不要引用）：Claude 对本 repo 的 PR 审 1 次并留 1 则留言；不是合并条件，fork PR 不跑，不用 secret。repo variable `CLAUDE_REVIEW_FEDERATION_RULE_ID` 为空时跳过并写 warning |
+| `REVIEW.md` | 审查规则：威胁模型、P1 规则、不用报的事 |
 | `DESENSE-SCAN.txt` | 去敏扫描记录（不含内部名称） |
 
 ## 测试
