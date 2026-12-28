@@ -15,7 +15,7 @@ import hashlib
 import re
 
 from . import body_items, claude_review, model, risk_paths
-from .dependabot_merge import is_dependabot
+from .dependabot_merge import BLOCK_ON_ANY, BLOCK_ON_P1, is_dependabot
 from .marker import FULL_SHA_RE, sha_eq
 
 SCHEMA = "review-loop-sweep.v1"
@@ -45,6 +45,7 @@ TYPES = {
     # Only with a review_mode that reads the Claude review:
     "claude_review_missing": (OWNER, REMIND),
     "claude_p1_open": (OWNER, REMIND),
+    "claude_findings_open": (OWNER, REMIND),  # only with claude_block_on any
     "ready_unmerged": (OWNER, REMIND),
     "round_cap_p1": (ESCALATE, ONCE),
     "round_cap_new_head": (ESCALATE, ONCE),
@@ -80,6 +81,10 @@ SUMMARY = {
         " Claude review workflow and run it again, or have a human decide when the PR changes a file that steers its own review"
     ),
     "claude_p1_open": "the latest Claude review found a P1; fix it and push, or run the review again if it is wrong",
+    "claude_findings_open": (
+        "the Claude review of the live head has findings below P1 and claude_block_on any holds the merge;"
+        " fix them and push, or run the review again if they are wrong"
+    ),
     "ready_unmerged": "Codex done, no unresolved findings, CI green or absent; merge it or say why not",
     "round_cap_p1": "round cap reached and a Codex P1 is still unresolved; needs a human decision",
     "round_cap_new_head": "round cap reached and a new head waits for review; another round needs approval",
@@ -207,7 +212,7 @@ def parse_thresholds(value):
 class Config(object):
     def __init__(
         self, owner, cc=(), supervisor="", approval_tiers="L2,L3", default_tier="L2", thresholds="", l3_paths="",
-        review_mode="", either_wait_minutes=None,
+        review_mode="", either_wait_minutes=None, claude_block_on="",
     ):
         cc = list(cc or ())
         if not _slug(owner) or not all(_slug(c) for c in cc):
@@ -223,6 +228,8 @@ class Config(object):
         try:
             self.review_mode = claude_review.parse_mode(review_mode)
             self.either_wait_minutes = claude_review.parse_wait(either_wait_minutes)
+            # The sweep has no block_on, so unset is p1 here, also when the auto-merge caller has block_on any.
+            self.claude_block_on = claude_review.parse_block_on(claude_block_on, BLOCK_ON_P1)
         except claude_review.ConfigError as exc:
             raise ConfigError(str(exc)) from None
         try:
@@ -489,6 +496,17 @@ _LANDING = ("ready_unmerged", "approval_needed", "round_cap_reached")
 _ASK_CODEX = ("codex_request", "codex_unresponsive")
 
 
+def _claude_findings_hold(claude, cfg):
+    """claude_block_on any: the newest result for the live head has findings below P1, so auto-merge holds the PR.
+
+    Not while a new review runs, not with an open P1 (claude_p1_open), and not when the mode needs a trusted
+    review and this one is not (claude_review_missing).
+    """
+    why = claude_review.missing_reason(claude)
+    counts = why is None or (cfg.review_mode == claude_review.EITHER and why == "claude_review_untrusted")
+    return cfg.claude_block_on == BLOCK_ON_ANY and counts and claude["findings"] == claude_review.NO_P1 and claude["p1"] is not True
+
+
 def _mode_candidates(f, now, cfg):
     """_review_candidates for the caller's review_mode. Mode codex (the default) changes nothing.
 
@@ -520,7 +538,16 @@ def _mode_candidates(f, now, cfg):
     finished = why is None and (only_claude or alone)
     own = [] if only_claude else f.get("reviewed") or []
     g["reviewed"] = [c for c in total if finished or c in own or not sha_eq(c, f["head_sha"])]
+    # Open Claude findings take the way of open Codex findings: a reminder below the round cap, and at the cap
+    # round_cap_reached. The marker flag of Codex decides that way, so set it when Codex itself has none open.
+    marker = g.get("marker")
+    held = _claude_findings_hold(claude, cfg) and isinstance(marker, dict) and marker.get("has_unresolved_findings") is False
+    if held:
+        times = [x for x in (g.get("marker_updated_at"), claude["at"]) if isinstance(x, (int, float))]
+        g.update(marker=dict(marker, has_unresolved_findings=True), marker_updated_at=max(times, default=None))
     out = _review_candidates(g, now, cfg)
+    if held and not g.get("p1_open"):
+        out = [("claude_findings_open", age) if kind == "findings_unaddressed" else (kind, age) for kind, age in out]
     if only_claude:
         out = [c for c in out if c[0] not in _ASK_CODEX]
     required = mode in (claude_review.BOTH, claude_review.CLAUDE)
@@ -710,6 +737,8 @@ def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None, breaker
         text = _who_reviewed(f, claude, cfg.review_mode) + ", CI green or absent; merge it or say why not"
     if kind == "round_cap_p1" and claude and claude["p1"] is True:
         text += " (a P1 of the Claude review)"
+    if kind == "round_cap_reached" and claude and _claude_findings_hold(claude, cfg):
+        text += " (the Claude review has findings below P1)"
     event = {
         "schema": SCHEMA,
         "event_id": event_id(repo, f["pr"], head, kind, slot, attempt),

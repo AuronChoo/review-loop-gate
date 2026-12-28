@@ -92,6 +92,10 @@ on:
         description: 'review_mode either: minutes that Codex gets for a head before a Claude review alone counts (0..1440).'
         type: number
         default: 60
+      claude_block_on:
+        description: 'p1 (a Claude finding below P1 does not block) or any (it does). Empty: the value of block_on. A Claude P1 always blocks. No effect with review_mode codex. See README (Review mode).'
+        type: string
+        default: ""
       merge_method:
         description: squash, merge or rebase.
         type: string
@@ -202,6 +206,7 @@ jobs:
           REVIEW_LOOP_BLOCK_ON: ${{ inputs.block_on }}
           REVIEW_LOOP_REVIEW_MODE: ${{ inputs.review_mode }}
           REVIEW_LOOP_EITHER_WAIT_MINUTES: ${{ inputs.either_wait_minutes }}
+          REVIEW_LOOP_CLAUDE_BLOCK_ON: ${{ inputs.claude_block_on }}
           REVIEW_LOOP_MERGE_METHOD: ${{ inputs.merge_method }}
           REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
           REVIEW_LOOP_DRY_RUN: ${{ inputs.dry_run }}

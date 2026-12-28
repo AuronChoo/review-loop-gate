@@ -41,5 +41,6 @@ jobs:
       # repository needs a claude-pr-review.yml with the 3 result steps. Give the sweep the same values.
       # review_mode: either
       # either_wait_minutes: 60
+      # claude_block_on: p1  # or any; unset: the value of block_on
       pr_number: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '') }}
       dry_run: ${{ inputs.dry_run == true }}

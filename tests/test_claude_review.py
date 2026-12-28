@@ -203,6 +203,62 @@ class Either(unittest.TestCase):
             self.assertIn("unresolved_findings", reasons(pr("absent", pushed=LONG_AGO, comments=c), "either", block_on="any"))
 
 
+class ClaudeBlockOn(unittest.TestCase):
+    """block_on is for the findings of Codex, claude_block_on for those of Claude."""
+
+    LEVELS = ("p1", "any")
+
+    def test_every_pair_of_values_in_every_mode(self):
+        """Which findings below P1 hold the PR, against an independent model."""
+        for mode, codex_on, claude_on, open_, k in itertools.product(
+                cr.MODES, self.LEVELS, ("",) + self.LEVELS, (False, True), ("done", "minor")):
+            want = []
+            if codex_on == "any" and open_ and mode != "claude":
+                want.append("unresolved_findings")
+            if (claude_on or codex_on) == "any" and k == "minor" and mode != "codex":
+                want.append("claude_unresolved_findings")
+            f = pr("done", k, comments=codex(unresolved=open_))
+            self.assertEqual(reasons(f, mode, block_on=codex_on, claude_block_on=claude_on), want, (mode, codex_on, claude_on, open_, k))
+
+    def test_no_value_lets_a_claude_p1_through(self):
+        cases = {
+            "p1 on the head": claude(findings=cr.P1),
+            "p1 of an earlier head": claude(cr.FAILED, p1=True, commits=[OLD]),
+            "p1, then a clean untrusted result": claude(p1=True, untrusted=True),
+            "p1, then an untrusted result with minor findings": claude(findings=cr.NO_P1, p1=True, untrusted=True),
+        }
+        for (name, c), mode, codex_on, claude_on in itertools.product(
+                cases.items(), ("either", "both", "claude"), self.LEVELS, ("",) + self.LEVELS):
+            for state in ("done", "absent"):
+                got = reasons(pr(state, claude=c, pushed=LONG_AGO), mode, block_on=codex_on, claude_block_on=claude_on)
+                self.assertIn("claude_unresolved_p1", got, (name, mode, codex_on, claude_on, state))
+
+    def test_unset_is_the_same_as_the_value_of_block_on(self):
+        for c, k, mode, level in itertools.product(CODEX_STATES, CLAUDE_STATES, cr.MODES, self.LEVELS):
+            f = pr(c, k, pushed=LONG_AGO)
+            want = reasons(f, mode, block_on=level, claude_block_on=level)
+            for unset in ("", " ", None):
+                self.assertEqual(reasons(f, mode, block_on=level, claude_block_on=unset), want, (c, k, mode, level))
+
+    def test_mode_codex_ignores_it(self):
+        for c, k, level in itertools.product(CODEX_STATES, CLAUDE_STATES, self.LEVELS):
+            f = pr(c, k)
+            for claude_on in self.LEVELS:
+                self.assertEqual(reasons(f, "codex", block_on=level, claude_block_on=claude_on), reasons(f, "codex", block_on=level))
+
+    def test_claude_alone_with_minor_findings(self):
+        f = pr("absent", "minor", pushed=LONG_AGO)
+        self.assertEqual(reasons(f, "either", block_on="any", claude_block_on="p1"), [])
+        self.assertEqual(reasons(f, "either", block_on="p1", claude_block_on="any"), ["claude_unresolved_findings"])
+
+    def test_a_bad_value_is_a_configuration_error_in_every_mode(self):
+        for bad, mode in itertools.product(("P1", "p2", "none", "all", "p1,any", "false"), cr.MODES):
+            with self.assertRaises(am.ConfigError):
+                am.Config(review_mode=mode, claude_block_on=bad)
+            with self.assertRaises(sweep.ConfigError):
+                tsw.cfg(review_mode=mode, claude_block_on=bad)
+
+
 class Rounds(unittest.TestCase):
     A, B, C = "1" * 40, "2" * 40, "3" * 40
 
@@ -554,6 +610,21 @@ class AutoMergeEndToEnd(unittest.TestCase):
             f = tsw.facts(author=dict(tam.BOT), created_at=NOW - 9 * H, marker=None, marker_updated_at=None, reviewed=[], reviewed_now=[])
             self.assertEqual(tsw.types(f, tsw.cfg(review_mode=mode)), tsw.types(f), mode)
 
+    def test_claude_block_on_reaches_the_decision(self):
+        for block_on, claude_on, want in (("any", "p1", "merged"), ("any", "", "skip:claude_unresolved_findings"),
+                                          ("p1", "any", "skip:claude_unresolved_findings"), ("p1", "", "merged")):
+            self.gh = tam.FakeGitHub()
+            self.add([run()], {1: [job(cr.NO_P1)]})
+            got = self.result("either", REVIEW_LOOP_BLOCK_ON=block_on, REVIEW_LOOP_CLAUDE_BLOCK_ON=claude_on)
+            self.assertEqual(got, want, (block_on, claude_on))
+
+    def test_a_bad_claude_block_on_merges_nothing(self):
+        self.add([run()], {1: [job()]})
+        for mode in cr.MODES:
+            self.assertIsNone(self.result(mode, REVIEW_LOOP_CLAUDE_BLOCK_ON="p2"))
+            self.assertEqual(self.rc, 2)
+        self.assertEqual(self.gh.puts, [])
+
     def test_a_bad_mode_is_a_configuration_error(self):
         self.add([run()], {1: [job()]})
         for kw in ({"REVIEW_LOOP_REVIEW_MODE": "any"}, {"REVIEW_LOOP_EITHER_WAIT_MINUTES": "soon"}):
@@ -694,6 +765,79 @@ class SweepModes(unittest.TestCase):
             event = tsw.planned(f, tsw.cfg(review_mode=mode))
             self.assertEqual(event["type"], "ready_unmerged")
             self.assertIn(want, event["summary"], mode)
+
+    def minor(self, codex_done=True, claude_kw=None, **kw):
+        got = dict(findings=cr.NO_P1, commits=[tsw.HEAD], at=NOW - 5 * H, since=NOW - 6 * H)
+        got.update(claude_kw or {})
+        return self.f(claude(**got), codex_done, **kw)
+
+    def held(self, f, mode, level="any"):
+        return tsw.types(f, tsw.cfg(review_mode=mode, claude_block_on=level))
+
+    def test_minor_claude_findings_are_ready_unless_claude_block_on_is_any(self):
+        for mode in ("either", "both", "claude"):
+            for level in ("", "p1"):
+                self.assertEqual(self.held(self.minor(), mode, level), ["ready_unmerged"], (mode, level))
+            self.assertEqual(self.held(self.minor(), mode), ["claude_findings_open"], mode)
+            self.assertEqual(self.held(self.f(), mode), ["ready_unmerged"], mode)  # no findings
+        self.assertEqual(self.held(self.minor(), "codex"), ["ready_unmerged"])
+        for mode in ("either", "claude"):  # Claude alone
+            self.assertEqual(self.held(self.minor(codex_done=False), mode), ["claude_findings_open"], mode)
+
+    def test_held_claude_findings_wait_for_findings_hours_after_the_newest_review(self):
+        for mode in ("either", "both", "claude"):
+            self.assertEqual(self.held(self.minor(claude_kw={"at": NOW - H}), mode), [], mode)
+
+    def test_held_claude_findings_at_the_round_cap(self):
+        f = self.minor(claude_kw={"commits": ["1" * 40, "2" * 40, tsw.HEAD]})
+        for mode in ("either", "both", "claude"):
+            self.assertEqual(self.held(f, mode), ["round_cap_reached"], mode)
+            self.assertEqual(self.held(dict(f, ci="red"), mode), ["ci_red_stale"], mode)
+            event = tsw.planned(f, tsw.cfg(review_mode=mode, claude_block_on="any"))
+            self.assertIn("(the Claude review has findings below P1)", event["summary"])
+
+    def test_the_more_urgent_signals_stay(self):
+        p1 = self.minor(claude_kw={"p1": True, "untrusted": True})
+        for mode in ("either", "both", "claude"):
+            self.assertEqual(self.held(p1, mode), ["claude_p1_open"], mode)
+        self.assertEqual(self.held(self.minor(p1_open=1), "either"), ["findings_unaddressed"])
+        self.assertEqual(self.held(self.minor(marker=tsw.marker(any_=True, unresolved=True)), "either"), ["findings_unaddressed"])
+        running = self.minor(claude_kw={"status": cr.IN_PROGRESS, "findings": cr.NO_P1})
+        self.assertEqual(self.held(running, "either"), [])
+        untrusted = self.minor(claude_kw={"untrusted": True})
+        self.assertEqual(self.held(untrusted, "either"), ["claude_findings_open"])
+        self.assertEqual(self.held(untrusted, "both"), ["claude_review_missing"])
+
+    def test_the_sweep_never_asks_to_land_what_the_same_setting_holds(self):
+        """Sweep against auto-merge, over all states: ready_unmerged only for a PR without a reason to skip."""
+        ready = 0
+        for c, k, mode, level in itertools.product(CODEX_STATES, CLAUDE_STATES, cr.MODES, ("p1", "any")):
+            got = dict(CLAUDE_STATES[k], commits=[tsw.HEAD] if CLAUDE_STATES[k]["commits"] else [])
+            if got["since"] is not None:
+                got.update(since=NOW - 6 * H, at=NOW - 5 * H if got["at"] else None)
+            if c == "absent":
+                codex_side = dict(marker=None, marker_updated_at=None)
+            else:
+                codex_side = dict(marker=tsw.marker(tsw.OLD if c == "stale" else tsw.HEAD, {"running": "in_progress", "failed": "failed"}.get(c, "completed")))
+            f = self.f(got, reviewed=[tsw.HEAD] if c == "done" else [], reviewed_now=[tsw.HEAD] if c == "done" else [], **codex_side)
+            if "ready_unmerged" in self.held(f, mode, level):
+                ready += 1
+                self.assertEqual(reasons(pr(c, k, pushed=NOW - 6 * H), mode, claude_block_on=level), [], (c, k, mode, level))
+        self.assertGreater(ready, 20)
+
+    def test_claude_block_on_reaches_the_sweep(self):
+        case = tsw.EndToEnd("run_plan")
+        case.setUp()
+        self.addCleanup(case.tearDown)
+        for level, want in (("any", "any"), ("p1", "p1"), ("", "p1")):
+            self.assertEqual(run_gate._sweep_config(tsw.env(REVIEW_LOOP_CLAUDE_BLOCK_ON=level)).claude_block_on, want)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = os.path.join(tmp.name, "plan.json")
+        rc = run_gate.main(["sweep-plan", "--out", out], env=tsw.env(REVIEW_LOOP_CLAUDE_BLOCK_ON="p2"), http=case.gh)
+        self.assertEqual((rc, case.gh.posts, os.path.exists(out)), (2, [], False))
+        text = (ROOT / ".github" / "workflows" / "review-loop-sweep.yml").read_text(encoding="utf-8")
+        self.assertIn("REVIEW_LOOP_CLAUDE_BLOCK_ON: ${{ inputs.claude_block_on }}", text)
 
     def test_the_default_payload_keeps_its_keys(self):
         f = self.f()

@@ -134,6 +134,7 @@ class Config(object):
         merge_l3=False,
         review_mode="",
         either_wait_minutes=None,
+        claude_block_on="",
     ):
         if not isinstance(merge_l3, bool):
             raise ConfigError("merge_l3 must be a bool")
@@ -165,6 +166,7 @@ class Config(object):
             raise ConfigError("the auto-merge label cannot be a hold label")
         try:
             self.block_on = parse_block_on(block_on or BLOCK_ON_P1)
+            self.claude_block_on = claude_review.parse_block_on(claude_block_on, self.block_on)
         except ValueError as exc:
             raise ConfigError(str(exc)) from None
 
@@ -249,16 +251,17 @@ def base_state(f):
     return "base_overlap" if overlap else None
 
 
-def _any_findings(f, mode, marker, codex_why):
-    """block_on any: the reviews that count must have no unresolved finding of any priority."""
-    out = []
+def _any_findings(f, cfg, marker, codex_why):
+    """The findings below P1 that block: of Codex with block_on any, of Claude with claude_block_on any."""
+    mode, out = cfg.review_mode, []
     flag = marker.get("has_unresolved_findings") if marker is not None else None
     # either: a head that Codex did not finish may land on the Claude review. A known open finding still
     # blocks, and so do several markers: any of them may have one.
     silent = mode == claude_review.EITHER and codex_why not in (None, "ambiguous_marker") and flag is not True
-    if mode != claude_review.CLAUDE and flag is not False and not silent:
+    if cfg.block_on == BLOCK_ON_ANY and mode != claude_review.CLAUDE and flag is not False and not silent:
         out.append("unresolved_findings")
-    if mode != claude_review.CODEX and claude_review.claude_facts(f)["findings"] not in (None, claude_review.NONE):
+    findings = claude_review.claude_facts(f)["findings"]
+    if cfg.claude_block_on == BLOCK_ON_ANY and mode != claude_review.CODEX and findings not in (None, claude_review.NONE):
         out.append("claude_unresolved_findings")
     return out
 
@@ -330,8 +333,7 @@ def evaluate(facts, cfg, now=None):
             reasons.append("p1_unknown")
         elif p1 > 0:
             reasons.append("unresolved_p1")
-    if cfg.block_on == BLOCK_ON_ANY:
-        reasons.extend(_any_findings(f, mode, marker, codex_why))
+    reasons.extend(_any_findings(f, cfg, marker, codex_why))
 
     mergeable = f.get("mergeable")
     if mergeable is False:

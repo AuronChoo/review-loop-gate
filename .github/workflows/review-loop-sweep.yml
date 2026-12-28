@@ -54,6 +54,10 @@ on:
         description: 'review_mode either: minutes that Codex gets for a head before a Claude review alone counts (0..1440).'
         type: number
         default: 60
+      claude_block_on:
+        description: 'p1 (a Claude finding below P1 does not block) or any (it does). Empty: p1, because the sweep has no block_on. Give the value that the auto-merge caller uses. See README (Review mode).'
+        type: string
+        default: ""
       own_workflows:
         description: Comma-separated workflow names of the review loop itself; never counted as CI.
         type: string
@@ -157,6 +161,7 @@ jobs:
           REVIEW_LOOP_L3_PATHS: ${{ inputs.l3_paths }}
           REVIEW_LOOP_REVIEW_MODE: ${{ inputs.review_mode }}
           REVIEW_LOOP_EITHER_WAIT_MINUTES: ${{ inputs.either_wait_minutes }}
+          REVIEW_LOOP_CLAUDE_BLOCK_ON: ${{ inputs.claude_block_on }}
           REVIEW_LOOP_THRESHOLDS: ${{ inputs.thresholds }}
           REVIEW_LOOP_OWN_WORKFLOWS: ${{ inputs.own_workflows }}
         run: /usr/bin/python3 -I -S -B gate/ops/review-loop-gate/run_gate.py sweep-plan --out "$RUNNER_TEMP/review-loop-sweep-plan.json"
