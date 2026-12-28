@@ -546,6 +546,19 @@ def _mode_candidates(f, now, cfg):
     return out
 
 
+def _who_reviewed(f, claude, mode):
+    """The first words of ready_unmerged when Claude can stand in for Codex: say which side finished this head."""
+    _marker, on_head, status, _in_progress, _done = _head_review(f)
+    out = []
+    if mode != claude_review.CLAUDE:
+        out.append("Codex done, no unresolved findings" if on_head and status == "completed" else "Codex did not finish this head")
+    if claude_review.missing_reason(claude) is None:
+        out.append("Claude done, " + ("no findings" if claude["findings"] == claude_review.NONE else "no P1 but other findings"))
+    else:
+        out.append("no Claude review counts")
+    return "; ".join(out)
+
+
 def _review_candidates(f, now, cfg):
     t = cfg.t
     hour = 3600
@@ -693,6 +706,8 @@ def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None, breaker
         more = " and %d more" % (len(shared) - 5) if len(shared) > 5 else ""
         text += " (behind by %d; shared files: %s%s)" % (f["behind_by"], ", ".join(shared[:5]), more)
     claude = f.get("claude") if cfg.review_mode != claude_review.CODEX else None
+    if kind == "ready_unmerged" and claude:
+        text = _who_reviewed(f, claude, cfg.review_mode) + ", CI green or absent; merge it or say why not"
     if kind == "round_cap_p1" and claude and claude["p1"] is True:
         text += " (a P1 of the Claude review)"
     event = {

@@ -681,6 +681,20 @@ class SweepModes(unittest.TestCase):
             self.assertNotIn("gate_ci", plain)
             self.assertEqual(strict.get("gate_ci", strict["ci"]), plain["ci"], (checks, workflows))
 
+    def test_ready_unmerged_says_who_reviewed(self):
+        minor = claude(findings=cr.NO_P1, commits=[tsw.HEAD], at=NOW - 5 * H, since=NOW - 6 * H)
+        cases = [
+            (self.f(), "codex", "Codex done, no unresolved findings, CI green"),
+            (self.f(), "both", "Codex done, no unresolved findings; Claude done, no findings, CI green"),
+            (self.f(minor, codex_done=False), "either", "Codex did not finish this head; Claude done, no P1 but other findings, CI green"),
+            (self.f(claude(cr.FAILED, since=None)), "either", "Codex done, no unresolved findings; no Claude review counts, CI green"),
+            (self.f(minor, codex_done=False), "claude", ": Claude done, no P1 but other findings, CI green"),
+        ]
+        for f, mode, want in cases:
+            event = tsw.planned(f, tsw.cfg(review_mode=mode))
+            self.assertEqual(event["type"], "ready_unmerged")
+            self.assertIn(want, event["summary"], mode)
+
     def test_the_default_payload_keeps_its_keys(self):
         f = self.f()
         plain = {k: v for k, v in f.items() if k != "claude"}
