@@ -369,7 +369,7 @@ class Gather(unittest.TestCase):
 
     def test_a_pr_that_changes_what_claude_or_git_reads_is_untrusted(self):
         for path in ("CLAUDE.md", "CLAUDE.local.md", "src/CLAUDE.md", "claude.MD", ".claude", ".claude/CLAUDE.md", ".claude/rules/a.md",
-                     ".claude/settings.json", ".claude/settings.local.json", "src/.claude/rules/a.md", ".gitattributes", "src/.gitattributes"):
+                     ".claude/settings.json", ".claude/settings.local.json", "src/.claude/rules/a.md", ".gitattributes", "src/.gitattributes", ".gitmodules", "AGENTS.md", "src/AGENTS.md"):
             for kw in ({"files": ["src/a.py", path]}, {"previous_files": [path]}):
                 self.assertTrue(self.gather([run()], {1: [job()]}, **kw)["untrusted"], (path, kw))
             self.assertEqual(self.state([run()], {1: [job(cr.P1)]}, files=[path]), (cr.REVIEWED, cr.P1, True), path)

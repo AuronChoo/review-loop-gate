@@ -37,9 +37,10 @@ RESULT_STEPS = {
     "Result: reviewed, P1 found": P1,
 }
 # A PR that changes one of these can steer its own review: the workflow, the instructions and settings that Claude
-# Code knows, or what git shows as a diff. The names and the directory below count at any depth.
+# Code knows (AGENTS.md: when there is no CLAUDE.md), or what git shows as a diff. The names and the directory
+# below count at any depth. The workflow has flags against most of them, but a caller's copy may lack one.
 SELF_REVIEW_PATHS = (".github/workflows/", ".github/actions/")
-SELF_REVIEW_NAMES = frozenset({"claude.md", "claude.local.md", ".gitattributes"})
+SELF_REVIEW_NAMES = frozenset({"claude.md", "claude.local.md", "agents.md", ".gitattributes", ".gitmodules"})
 SELF_REVIEW_DIR = ".claude"
 
 REVIEWED, IN_PROGRESS, FAILED, MISSING, UNKNOWN = "reviewed", "in_progress", "failed", "missing", "unknown"
