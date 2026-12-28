@@ -353,6 +353,17 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - `dry_run: true` 只列出 `would_delete`，不删除。
 - 不适用：故意保留已合并分支的 repo（例如以 PR 合并的长期分支）。这类 repo 不要加这个 job，或先给要保留的分支开启 branch protection。
 
+## Claude 审查的认证（本 repo 自用）
+
+`claude-pr-review.yml` 不用 secret。它用 GitHub 签发的 OIDC 身份换短期 token（Workload Identity Federation）。规则在 Claude Console 里，规则 id 存在 repo variable `CLAUDE_REVIEW_FEDERATION_RULE_ID`。
+
+- 规则比对这些 claim：`repository`、`repository_owner`、`repository_id`、`repository_owner_id`，以及 `event_name` 等于 `pull_request`。
+- 规则不比对 `sub`。本 repo 启用了 immutable subject，所以 `sub` 是 `repo:<owner>@<owner_id>/<repo>@<repo_id>:pull_request`，不是旧格式 `repo:<owner>/<repo>:pull_request`。只写旧格式的规则不会匹配。
+- 两个数字 id 不随改名而变。repo 改名或转移后，名称类 claim 会变，要同步更新规则。
+- 查看本 repo 的 `sub` 前缀：`gh api repos/<owner>/<repo>/actions/oidc/customization/sub`。
+- 审查只在 PR 的 `opened` 与 `ready_for_review` 时开始。改了规则后要再试一次，把 PR 转为 draft 再转回 ready。
+- 换 token 失败时 check 仍是绿色。原因写在该次运行的 warning 里。
+
 ## 仓库设置
 
 - 默认分支开启 branch protection：禁止 force push 与删除，合并需审阅。
