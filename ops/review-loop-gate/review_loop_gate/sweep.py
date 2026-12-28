@@ -442,7 +442,10 @@ def _head_review(f):
     marker = f.get("marker")
     on_head = isinstance(marker, dict) and sha_eq(marker.get("commit_sha"), head)
     status = marker.get("status") if on_head else None
-    reviewed_head = any(sha_eq(s, head) for s in f.get("reviewed") or [])
+    # reviewed_now leaves out rounds that only the summary comment's edit history still has: a head that
+    # was reviewed once and whose marker has since moved on or failed is not "done" (it needs a review).
+    now = f.get("reviewed_now")
+    reviewed_head = any(sha_eq(s, head) for s in (f.get("reviewed") if now is None else now) or [])
     in_progress = on_head and status != "completed" and status not in FAILED_MARKER_STATUSES
     done = (on_head and status == "completed") or (reviewed_head and not in_progress)
     return marker, on_head, status, in_progress, done
@@ -478,6 +481,10 @@ def _review_candidates(f, now, cfg):
     tier = f["tier"]
     cap = ROUND_CAPS[tier]
     rounds = rounds_of(f.get("reviewed"))
+    # False: the Codex review history was not read in full (sweep_facts.marker_history), so `rounds` is a
+    # lower bound. Then nothing that asks for another round or for landing is sent (codex_request,
+    # round_cap_reached, ready_unmerged): the auto-merge job holds such a PR (review_rounds_unknown).
+    rounds_known = f.get("reviewed_complete") is True
     out = []
     if rounds > cap:
         out.append(("over_round_cap", 0))
@@ -498,7 +505,8 @@ def _review_candidates(f, now, cfg):
         if rounds >= cap:
             out.append(("round_cap_new_head", age))
         else:
-            out.append(("codex_request", age))
+            if rounds_known:
+                out.append(("codex_request", age))
             out.append(("codex_unresponsive", age))
         return out
 
@@ -536,7 +544,8 @@ def _review_candidates(f, now, cfg):
         return out
     if cap_findings:
         # Only once CI is green or absent: accept the remaining non-P1 findings at the cap and land.
-        out.append(("round_cap_reached", age))
+        if rounds_known:
+            out.append(("round_cap_reached", age))
         return out
     if f.get("mergeable") is False:
         if age >= t["conflict_hours"] * hour:
@@ -551,7 +560,10 @@ def _review_candidates(f, now, cfg):
     if age >= t["ready_hours"] * hour:
         # Dependabot PRs never wait for human approval (owner rule); dependabot-merge lands them.
         needs_approval = tier in cfg.approval_tiers and not is_dependabot(f.get("author"))
-        out.append(("approval_needed", age) if needs_approval else ("ready_unmerged", age))
+        if needs_approval:
+            out.append(("approval_needed", age))
+        elif rounds_known:
+            out.append(("ready_unmerged", age))
     return out
 
 

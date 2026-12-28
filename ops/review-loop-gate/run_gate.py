@@ -811,10 +811,10 @@ def cmd_auto_merge(args, env, http):
             _ensure_files(gh, facts, repo, pr)
         except Exception:  # one PR must not stop the others; class names and messages stay out of the log
             errors += 1
-            rows.append((pr, "-", "-", "-", "read_failed"))
+            rows.append((pr, "-", "-", "-", "-", "-", "read_failed"))
             continue
         if facts.get("pr_state") != "open":
-            rows.append((pr, "-", "-", "-", "skip:pr_not_open"))
+            rows.append((pr, "-", "-", "-", "-", "-", "skip:pr_not_open"))
             continue
         verdict = auto_merge.evaluate(facts, cfg)
         raw_head = facts.get("head_sha")
@@ -862,12 +862,14 @@ def cmd_auto_merge(args, env, http):
                     if outcome.startswith("failed:"):
                         warnings += 1
                     print("%s: pr=%s head branch %s" % (AUTO_MERGE_PREFIX, pr, outcome))
-        rows.append((pr, head[:12] or "-", "L%d" % verdict["tier"], label_note, result))
-    lines = ["| PR | head | tier | labels | result |", "|---|---|---|---|---|"]
-    lines += ["| #%s | `%s` | %s | `%s` | `%s` |" % row for row in rows]
+        # rounds=unknown: the Codex review history was not read in full, so the count is not usable.
+        rounds = str(verdict["rounds"]) if verdict["rounds_complete"] else "unknown"
+        rows.append((pr, head[:12] or "-", "L%d" % verdict["tier"], label_note, rounds, verdict["round_cap"], result))
+    lines = ["| PR | head | tier | labels | rounds | cap | result |", "|---|---|---|---|---|---|---|"]
+    lines += ["| #%s | `%s` | %s | `%s` | %s | %s | `%s` |" % row for row in rows]
     _append(env.get("GITHUB_STEP_SUMMARY"), "\n".join(lines) + "\n")
     for row in rows:
-        print("%s: pr=%s head=%s tier=%s labels=%s result=%s" % ((AUTO_MERGE_PREFIX,) + row))
+        print("%s: pr=%s head=%s tier=%s labels=%s rounds=%s cap=%s result=%s" % ((AUTO_MERGE_PREFIX,) + row))
     issue_warnings = 0
     if close_issues:
         issue_warnings = _close_linked_issues(gh, repo, merged_now, dry_run, env.get("GITHUB_STEP_SUMMARY"))

@@ -47,6 +47,7 @@ def facts(**kw):
         "draft": False,
         "tier": 2,
         "reviewed": [HEAD],
+        "reviewed_complete": True,
         "marker": marker(),
         "marker_updated_at": NOW - 5 * H,
         "head_pushed_at": NOW - 6 * H,
@@ -420,6 +421,7 @@ class FakeGitHub(object):
         self.posts = []
         self.webhook_codes = [200]
         self.graphql = {None: gql_page([])}
+        self.edits = None
         pr = {
             "number": 7,
             "state": "open",
@@ -439,7 +441,7 @@ class FakeGitHub(object):
             "/repos/%s/pulls/7" % REPO: pr,
             "/repos/%s/pulls/8" % REPO: draft,
             "/repos/%s/issues/7/comments" % REPO: [
-                {"user": {"login": CODEX}, "body": CODEX_SUMMARY % HEAD, "created_at": iso(NOW - 9 * H), "updated_at": iso(NOW - 5 * H)}
+                {"user": {"login": CODEX}, "node_id": "IC_7", "body": CODEX_SUMMARY % HEAD, "created_at": iso(NOW - 9 * H), "updated_at": iso(NOW - 5 * H)}
             ],
             "/repos/%s/issues/8/comments" % REPO: [],
             "/repos/%s/commits/%s/check-runs" % (REPO, HEAD): {"check_runs": []},
@@ -459,6 +461,14 @@ class FakeGitHub(object):
             self.posts.append((headers, body))
             return self.webhook_codes.pop(0) if self.webhook_codes else 200, b""
         path = url[len("https://api.github.com"):]
+        if method == "POST" and path == "/graphql" and "userContentEdits" in json.loads(body.decode("utf-8"))["query"]:
+            # The edit history of the Codex summary comment: one version, the body as it is now.
+            reply = self.edits
+            if reply is None:
+                bodies = [c["body"] for c in self.routes["/repos/%s/issues/7/comments" % REPO] if isinstance(c, dict) and c.get("node_id")]
+                reply = {"data": {"node": {"userContentEdits": {
+                    "totalCount": len(bodies), "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [{"diff": b} for b in bodies]}}}}
+            return 200, json.dumps(reply).encode("utf-8")
         if method == "POST" and path == "/graphql":
             self.graphql_calls = getattr(self, "graphql_calls", 0) + 1
             after = json.loads(body.decode("utf-8"))["variables"]["after"]
