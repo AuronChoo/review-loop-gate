@@ -291,7 +291,7 @@ class SweepNeverAsksApprovalForDependabot(unittest.TestCase):
     def facts(self, author):
         return {
             "repo": REPO, "pr": 7, "head_sha": HEAD, "pr_state": "open", "from_fork": False, "draft": False,
-            "tier": 3, "reviewed": [HEAD], "marker": {"commit_sha": HEAD, "status": "completed",
+            "tier": 3, "reviewed": [HEAD], "reviewed_complete": True, "marker": {"commit_sha": HEAD, "status": "completed",
             "has_any_findings": False, "has_unresolved_findings": False}, "marker_updated_at": NOW - 5 * H,
             "head_pushed_at": NOW - 6 * H, "p1_open": 0, "ci": model.CI_GREEN, "mergeable": True, "ledger": {},
             "author": author,

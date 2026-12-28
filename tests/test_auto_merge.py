@@ -410,6 +410,16 @@ class FakeGitHub(object):
         )
         return pr
 
+    def bodies_of(self, node_id):
+        """The current body of the stored issue comment with this node id, as a one-version history."""
+        return [
+            c["body"]
+            for path, items in self.routes.items()
+            if path.endswith("/comments") and "/issues/" in path
+            for c in items
+            if isinstance(c, dict) and c.get("node_id") == node_id
+        ]
+
     def labels_on(self, n):
         return [l["name"] for l in self.routes["/repos/%s/pulls/%d" % (REPO, n)]["labels"]]
 
@@ -437,8 +447,10 @@ class FakeGitHub(object):
             return 200, json.dumps({"data": {"repository": {
                 "defaultBranchRef": {"name": "main"}, "pullRequest": None, "pullRequests": {"nodes": []}}}}).encode("utf-8")
         if method == "POST" and path == "/graphql" and "userContentEdits" in data["query"]:
-            # The edit history of the Codex summary comment: by default a comment that was never edited.
-            reply = self.edits.get(data["variables"]["id"], edits_page([]))
+            # The edit history of the Codex summary comment: by default one version, the body as it is now.
+            reply = self.edits.get(data["variables"]["id"])
+            if reply is None:
+                reply = edits_page(self.bodies_of(data["variables"]["id"]))
             if isinstance(reply, dict) and "pages" in reply:
                 reply = reply["pages"][data["variables"]["after"]]
             return 200, json.dumps(reply).encode("utf-8")

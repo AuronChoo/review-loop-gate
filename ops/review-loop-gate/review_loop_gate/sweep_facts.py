@@ -226,13 +226,28 @@ def comment_edit_bodies(api_post, node_id, max_pages=MAX_EDIT_PAGES):
     return None
 
 
+def _history_matches(comment, bodies):
+    """Whether `bodies` can be the whole edit history of `comment` as the REST API showed it.
+
+    With edits, one of them must be the comment's body exactly: the latest edit is the body, and a newer
+    edit made since the REST read still leaves the read body in the list. Without edits the comment must
+    never have been edited (created_at == updated_at, both present). An empty list for an edited comment,
+    bodies that are only fragments, or a history without the body would otherwise pass as complete.
+    """
+    if bodies:
+        return comment["body"] in bodies
+    created, updated = comment.get("created_at"), comment.get("updated_at")
+    return isinstance(created, str) and bool(created) and created == updated
+
+
 def marker_history(api_post, comments, full_shas):
     """(commits, complete): commits that any earlier version of the Codex summary comment marked completed.
 
     Codex reports a round without findings by editing its summary comment in place, so the next edit
     erases that round from the comment; only the edit history still has it. complete is False when the
     history of a Codex comment that carries the marker cannot be read in full (no GraphQL access, no
-    node id, an unusable or partial reply) or one of its versions has a marker that does not parse: the
+    node id, an unusable or partial reply), does not match the comment (_history_matches), or one of its
+    versions has a marker that does not parse: the
     round count is then a lower bound, and nothing may be decided from it (auto_merge:
     review_rounds_unknown). With no such comment there is nothing to read: ([], True).
     """
@@ -247,6 +262,9 @@ def marker_history(api_post, comments, full_shas):
         if bodies is None:
             complete = False
             continue
+        if not _history_matches(c, bodies):
+            # The reply was well formed but is not this comment's history, so it proves nothing.
+            complete = False
         for body in bodies:
             if MARKER not in body:
                 continue
@@ -526,7 +544,11 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None, read_fix_round
     facts["marker"], facts["marker_updated_at"] = marker, marker_at
     reviews = paged(api_get, "/repos/%s/pulls/%d/reviews" % (repo, pr))
     history, history_complete = marker_history(api_post, comments, full)
-    facts["reviewed"] = reviewed_commits(comments, reviews, marker, full) + history
+    # reviewed_now: what is on the PR now (reviews, receipts, the marker as it stands). It answers "is the
+    # live head reviewed" (sweep._head_review). reviewed adds the rounds only the edit history still has
+    # and is what the round count uses.
+    facts["reviewed_now"] = reviewed_commits(comments, reviews, marker, full)
+    facts["reviewed"] = facts["reviewed_now"] + history
     facts["reviewed_complete"] = history_complete
     facts["requested_at"] = requested_at(comments)
     threads = None
