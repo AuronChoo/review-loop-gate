@@ -302,6 +302,40 @@ class Gather(unittest.TestCase):
         self.assertEqual(self.state(runs, jobs), (cr.REVIEWED, cr.P1, True))
         self.assertEqual(self.state(runs, jobs, pr=2), (cr.REVIEWED, cr.NONE, False))
 
+    def test_two_runs_of_the_same_head(self):
+        runs = [run(2, at=NOW - 3 * H), run(1, at=NOW - 4 * H)]
+        for old, new, want in ((cr.P1, cr.NONE, False), (cr.NONE, cr.P1, True), (cr.P1, None, True)):
+            jobs = {1: [job(old, at=NOW - 4 * H)], 2: [job(new, at=NOW - 3 * H)]}
+            for listed in (runs, runs[::-1]):  # the order of the list does not matter
+                self.assertEqual(self.gather(listed, jobs)["p1"], want, (old, new))
+        jobs = {1: [job(cr.NONE, at=NOW - 4 * H)], 2: []}
+        got = self.gather([run(2, at=NOW - M, status="in_progress", conclusion=None), runs[1]], jobs)
+        self.assertEqual((got["status"], got["since"]), (cr.IN_PROGRESS, NOW - M))
+
+    def test_a_force_push_back_to_an_older_head(self):
+        b = "b" * 40  # heads: HEAD, then b, then HEAD again
+        runs = [run(2, sha=b, at=NOW - 3 * H), run(1, at=NOW - 4 * H)]
+        for first, second, want in ((cr.NONE, cr.P1, (cr.REVIEWED, cr.NONE, False)), (cr.P1, cr.NONE, (cr.REVIEWED, cr.P1, True))):
+            jobs = {1: [job(first, at=NOW - 4 * H)], 2: [job(second, at=NOW - 3 * H)], 3: []}
+            self.assertEqual(self.state(runs, jobs), want)  # the results of the live commit itself decide
+            again = [run(3, at=NOW - M, status="queued", conclusion=None)] + runs
+            self.assertEqual(self.state(again, jobs)[0], cr.IN_PROGRESS)  # the push starts a new review
+
+    def test_pages(self):
+        filler = [run(100 + i, head_branch="other") for i in range(100)]
+
+        def read(pages):
+            def api_get(path):
+                if "/jobs?" in path:
+                    return {"jobs": [job(cr.P1)]}
+                n = int(path.rsplit("page=", 1)[1])
+                return {"workflow_runs": pages[n - 1] if n <= len(pages) else []}
+            return cr.gather(api_get, REPO, dict(pr=1, head_sha=HEAD, head_ref="feature", created_at=NOW - 9 * H, files=["a.py"], previous_files=[]))
+
+        self.assertIs(read([filler, [run()]])["p1"], True)  # a P1 on page 2 is found
+        self.assertEqual(read([filler] * 9 + [[run()]])["status"], cr.REVIEWED)
+        self.assertEqual(read([filler] * 10 + [[run()]])["status"], cr.UNKNOWN)  # over the limit: blocks
+
     def test_a_short_or_similar_sha_is_not_the_live_head(self):
         self.assertEqual(self.state([run(sha=HEAD[:-1] + "0")], {1: [job()]})[0], cr.MISSING)
         self.assertEqual(self.state([run(sha=HEAD[:12])], {1: [job()]})[0], cr.UNKNOWN)
@@ -489,6 +523,36 @@ class AutoMergeEndToEnd(unittest.TestCase):
         self.gh.routes["/repos/%s/actions/workflows" % REPO] = {"workflows": [review]}
         self.assertEqual(self.result("either"), "skip:ci_none")
         self.assertEqual(self.result("codex"), "merged")  # as before this input existed
+
+    def test_both_and_claude_from_the_api_to_the_merge(self):
+        done, absent = None, []
+        cases = [  # Codex comments, Claude result (None: the review failed), result in both, result in claude
+            (done, cr.NONE, "merged", "merged"),
+            (done, cr.NO_P1, "merged", "merged"),
+            (done, cr.P1, "skip:claude_unresolved_p1", "skip:claude_unresolved_p1"),
+            (done, None, "skip:claude_review_failed", "skip:claude_review_failed"),
+            (absent, cr.NONE, "skip:no_codex_review", "merged"),
+            (absent, None, "skip:no_codex_review", "skip:claude_review_failed"),
+        ]
+        for comments, found, both, only in cases:
+            for mode, want in (("both", both), ("claude", only)):
+                self.gh = tam.FakeGitHub()
+                self.add([run()], {1: [job(found)]}, comments=comments)
+                self.assertEqual(self.result(mode, now=NOW + 9 * H), want, (mode, found))
+                self.assertEqual(len(self.gh.puts), want == "merged")
+
+    def test_a_cancelled_job_with_a_p1_blocks_a_pr_that_codex_passed(self):
+        self.add([run(conclusion="cancelled")], {1: [job(cr.P1, conclusion="cancelled")]})
+        self.assertEqual(self.result("either"), "skip:claude_unresolved_p1")
+
+    def test_a_dependabot_pr_is_the_same_in_every_mode(self):
+        for mode in cr.MODES:
+            self.gh = tam.FakeGitHub()
+            self.gh.add_pr(1, ["package.json"], user=dict(tam.BOT))
+            self.assertEqual(self.result(mode), "skip:dependabot_pr", mode)
+            self.assertFalse([p for _m, p in self.gh.calls if cr.WORKFLOW_FILE in p], mode)
+            f = tsw.facts(author=dict(tam.BOT), created_at=NOW - 9 * H, marker=None, marker_updated_at=None, reviewed=[], reviewed_now=[])
+            self.assertEqual(tsw.types(f, tsw.cfg(review_mode=mode)), tsw.types(f), mode)
 
     def test_a_bad_mode_is_a_configuration_error(self):
         self.add([run()], {1: [job()]})
