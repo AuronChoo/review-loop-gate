@@ -28,12 +28,15 @@ body, files, previous_files, p1_open, reviewed, reviewed_complete).
 Review rounds are the distinct commits in `reviewed`. They gate the merge only when `reviewed_complete`
 is True (sweep_facts.marker_history read the whole edit history of the Codex summary comment);
 otherwise the count is a lower bound and the PR is held (review_rounds_unknown).
+
+review_mode (caller input, default codex) says whose review counts: codex, either, both or claude. The
+rules for the Claude review are in claude_review; it needs facts["claude"] (claude_review.attach).
 """
 
 import hashlib
 import re
 
-from . import body_items, model, risk_paths
+from . import body_items, claude_review, model, risk_paths
 from .dependabot_merge import BLOCK_ON_ANY, BLOCK_ON_P1, is_dependabot, parse_block_on
 from .marker import CODEX_LOGIN, FULL_SHA_RE, MARKER, parse_review_state, sha_eq
 from .sweep import tier_of
@@ -87,6 +90,7 @@ REASONS = frozenset(
         "base_overlap_unknown",
     }
     | set(CI_REASONS.values())
+    | claude_review.REASONS
 )
 
 ROUND_CAPS = {0: 1, 1: 2, 2: 3, 3: 3}
@@ -128,10 +132,17 @@ class Config(object):
         l1_paths="",
         l2_paths="",
         merge_l3=False,
+        review_mode="",
+        either_wait_minutes=None,
     ):
         if not isinstance(merge_l3, bool):
             raise ConfigError("merge_l3 must be a bool")
         self.merge_l3 = merge_l3
+        try:
+            self.review_mode = claude_review.parse_mode(review_mode)
+            self.either_wait_minutes = claude_review.parse_wait(either_wait_minutes)
+        except claude_review.ConfigError as exc:
+            raise ConfigError(str(exc)) from None
         tier = (default_tier or "L2").strip()
         m = re.match(r"\AL([0-3])\Z", tier)
         if m is None:
@@ -238,7 +249,21 @@ def base_state(f):
     return "base_overlap" if overlap else None
 
 
-def evaluate(facts, cfg):
+def _any_findings(f, mode, marker, codex_why):
+    """block_on any: the reviews that count must have no unresolved finding of any priority."""
+    out = []
+    flag = marker.get("has_unresolved_findings") if marker is not None else None
+    # either: a head that Codex did not finish may land on the Claude review. A known open finding still
+    # blocks, and so do several markers: any of them may have one.
+    silent = mode == claude_review.EITHER and codex_why not in (None, "ambiguous_marker") and flag is not True
+    if mode != claude_review.CLAUDE and flag is not False and not silent:
+        out.append("unresolved_findings")
+    if mode != claude_review.CODEX and claude_review.claude_facts(f)["findings"] not in (None, claude_review.NONE):
+        out.append("claude_unresolved_findings")
+    return out
+
+
+def evaluate(facts, cfg, now=None):
     """{"decision": "merge"|"skip", "reason": first failing reason or READY, "reasons": [...],
     "tier": 0..3, "paths": classification, "labels": (add, remove), "open_items": n,
     "open_item_list": [{"line", "text"}], "rounds": n, "round_cap": n, "rounds_complete": bool}"""
@@ -277,15 +302,16 @@ def evaluate(facts, cfg):
     if items:
         reasons.append("open_decision_items")
 
-    marker, why = _codex_marker(f.get("comments"))
-    if why is not None:
-        reasons.append(why)
-    elif head is None or not sha_eq(marker.get("commit_sha"), head):
-        reasons.append("codex_review_stale_head")
-    elif marker.get("status") != "completed":
-        reasons.append("codex_review_in_progress")
-    rounds, cap = _rounds(f.get("reviewed")), ROUND_CAPS[pr_tier]
-    rounds_complete = f.get("reviewed_complete") is True
+    mode = cfg.review_mode
+    marker, codex_why = _codex_marker(f.get("comments"))
+    if codex_why is None:
+        if head is None or not sha_eq(marker.get("commit_sha"), head):
+            codex_why = "codex_review_stale_head"
+        elif marker.get("status") != "completed":
+            codex_why = "codex_review_in_progress"
+    reasons.extend(claude_review.review_reasons(f, mode, codex_why, now, cfg.either_wait_minutes))
+    reviewed, rounds_complete = claude_review.rounds(f, mode)
+    rounds, cap = _rounds(reviewed), ROUND_CAPS[pr_tier]
     if rounds > cap:
         # Already over the cap on what is known; rounds that could not be read only add to it.
         reasons.append("over_round_cap")
@@ -298,13 +324,14 @@ def evaluate(facts, cfg):
     if ci != model.CI_GREEN:
         reasons.append(CI_REASONS.get(ci, "ci_not_green") if isinstance(ci, str) else "ci_not_green")
 
-    p1 = f.get("p1_open")
-    if not isinstance(p1, int) or isinstance(p1, bool) or p1 < 0:
-        reasons.append("p1_unknown")
-    elif p1 > 0:
-        reasons.append("unresolved_p1")
-    if cfg.block_on == BLOCK_ON_ANY and (marker is None or marker.get("has_unresolved_findings") is not False):
-        reasons.append("unresolved_findings")
+    if mode != claude_review.CLAUDE:
+        p1 = f.get("p1_open")
+        if not isinstance(p1, int) or isinstance(p1, bool) or p1 < 0:
+            reasons.append("p1_unknown")
+        elif p1 > 0:
+            reasons.append("unresolved_p1")
+    if cfg.block_on == BLOCK_ON_ANY:
+        reasons.extend(_any_findings(f, mode, marker, codex_why))
 
     mergeable = f.get("mergeable")
     if mergeable is False:
@@ -324,6 +351,8 @@ def evaluate(facts, cfg):
         "rounds": rounds,
         "round_cap": cap,
         "rounds_complete": rounds_complete,
+        "review_mode": mode,
+        "codex_done": codex_why is None,
     }
     if reasons:
         out.update(decision=SKIP, reason=reasons[0], reasons=reasons)
@@ -342,6 +371,17 @@ def _base_line(facts):
     return "behind by %s commit(s), no file changed on both sides" % behind
 
 
+def _review_line(facts, verdict):
+    mode = verdict["review_mode"]
+    ci, p1, rounds = facts.get("ci"), int(facts.get("p1_open") or 0), verdict["rounds"]
+    if mode == claude_review.CODEX:
+        return "- CI: `%s`; unresolved Codex P1: %d; Codex review: completed on this head; review rounds: %d" % (ci, p1, rounds)
+    claude = claude_review.missing_reason(claude_review.claude_facts(facts)) or "completed on this head, no P1"
+    codex = "not used" if mode == claude_review.CLAUDE else "%s on this head, unresolved P1: %d" % (
+        "completed" if verdict["codex_done"] else "not completed", p1)
+    return "- CI: `%s`; review mode: `%s`; Codex review: %s; Claude review: %s; review rounds: %d" % (ci, mode, codex, claude, rounds)
+
+
 def merge_summary(facts, verdict, merge_sha):
     """The post-merge summary comment. Facts only: no token, no URL other than the PR's own context."""
     head = (facts.get("head_sha") or "").lower()
@@ -356,8 +396,7 @@ def merge_summary(facts, verdict, merge_sha):
         "",
         "- head: `%s`" % head[:12],
         "- merge commit: `%s`" % ((merge_sha or "unknown")[:12]),
-        "- CI: `%s`; unresolved Codex P1: %d; Codex review: completed on this head; review rounds: %d"
-        % (facts.get("ci"), int(facts.get("p1_open") or 0), verdict["rounds"]),
+        _review_line(facts, verdict),
         "- open decision items: none; hold labels: none",
         "- base: %s" % _base_line(facts),
         "- path rules hit: %s" % ("; ".join("`%s`" % h for h in hits) if hits else "none (ordinary change)"),

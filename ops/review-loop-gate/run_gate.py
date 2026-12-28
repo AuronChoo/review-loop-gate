@@ -10,7 +10,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from review_loop_gate import auto_merge, dependabot_merge, linked_issues, model
+from review_loop_gate import auto_merge, claude_review, dependabot_merge, linked_issues, model
 from review_loop_gate.decide import decide, decide_pr_event, triage_event
 from review_loop_gate.deliver import DeliveryError, deliver
 from review_loop_gate.github_facts import ApiError, gather_facts, paged, pr_facts
@@ -177,6 +177,8 @@ def _sweep_config(env):
         default_tier=env.get("REVIEW_LOOP_DEFAULT_TIER") or "L2",
         thresholds=env.get("REVIEW_LOOP_THRESHOLDS") or "",
         l3_paths=env.get("REVIEW_LOOP_L3_PATHS") or "",
+        review_mode=env.get("REVIEW_LOOP_REVIEW_MODE") or "",
+        either_wait_minutes=env.get("REVIEW_LOOP_EITHER_WAIT_MINUTES"),
     )
 
 
@@ -215,7 +217,9 @@ def cmd_sweep_plan(args, env, http, clock):
     fix_round = cfg.t["max_fix_round_lines"] > 0 or cfg.t["max_new_files_per_round"] > 0
     for pr in numbers:
         try:
-            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post, read_fix_round=fix_round)
+            review = claude_review.not_ci(cfg.review_mode)
+            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post, read_fix_round=fix_round, review=review)
+            claude_review.attach(gh.get, repo, facts, cfg.review_mode)
         except ApiError as exc:
             errors += 1
             rows.append((pr, "-", "read_failed", str(exc)))
@@ -232,7 +236,12 @@ def cmd_sweep_plan(args, env, http, clock):
             bots["unresponsive"] += flags["rebase_unanswered"]
             bots["stale_30d"] += flags["stale_30d"]
         head = (facts.get("head_sha") or "")[:12]
-        rec = decide(facts, cfg.owner, cfg.cc)
+        # The replay must give the event id of the gate, and that has the CI state in it. A Dependabot PR
+        # stays with the rules of mode codex.
+        gate_facts = dict(facts, ci=facts.get("gate_ci", facts.get("ci")))
+        if flags is not None:
+            facts = gate_facts
+        rec = decide(gate_facts, cfg.owner, cfg.cc)
         if rec["decision"] in model.NOTIFY_DECISIONS:
             payload = build_payload(rec)
             if payload["event_id"] not in (facts.get("gate_sent") or []):
@@ -768,7 +777,7 @@ def _close_linked_issues(gh, repo, merged_now, dry_run, summary_path):
     return failed
 
 
-def cmd_auto_merge(args, env, http):
+def cmd_auto_merge(args, env, http, clock=time.time):
     """Label every open PR by its path rules and merge the ordinary (not L3) ones that are ready.
 
     Each merge pins the evaluated head SHA. A merged PR gets a summary comment. Label problems and
@@ -790,6 +799,8 @@ def cmd_auto_merge(args, env, http):
         l1_paths=env.get("REVIEW_LOOP_L1_PATHS") or "",
         l2_paths=env.get("REVIEW_LOOP_L2_PATHS") or "",
         merge_l3=env.get("REVIEW_LOOP_MERGE_L3") == "true",
+        review_mode=env.get("REVIEW_LOOP_REVIEW_MODE") or "",
+        either_wait_minutes=env.get("REVIEW_LOOP_EITHER_WAIT_MINUTES"),
     )
     method = dependabot_merge.parse_merge_method(env.get("REVIEW_LOOP_MERGE_METHOD") or "squash")
     dry_run = env.get("REVIEW_LOOP_DRY_RUN") == "true"
@@ -807,8 +818,10 @@ def cmd_auto_merge(args, env, http):
     merged_now = {}
     for pr in numbers:
         try:
-            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post)
+            review = claude_review.not_ci(cfg.review_mode)
+            facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post, review=review)
             _ensure_files(gh, facts, repo, pr)
+            claude_review.attach(gh.get, repo, facts, cfg.review_mode)
         except Exception:  # one PR must not stop the others; class names and messages stay out of the log
             errors += 1
             rows.append((pr, "-", "-", "-", "-", "-", "read_failed"))
@@ -816,7 +829,7 @@ def cmd_auto_merge(args, env, http):
         if facts.get("pr_state") != "open":
             rows.append((pr, "-", "-", "-", "-", "-", "skip:pr_not_open"))
             continue
-        verdict = auto_merge.evaluate(facts, cfg)
+        verdict = auto_merge.evaluate(facts, cfg, int(clock()))
         raw_head = facts.get("head_sha")
         head = raw_head.lower() if isinstance(raw_head, str) else ""
         add, remove = verdict["labels"]
@@ -933,7 +946,7 @@ def main(argv=None, env=None, http=None, clock=None):
         if args.cmd == "dependabot-merge":
             return cmd_dependabot_merge(args, env, http)
         if args.cmd == "auto-merge":
-            return cmd_auto_merge(args, env, http)
+            return cmd_auto_merge(args, env, http, clock or time.time)
         if args.cmd == "branch-cleanup":
             return cmd_branch_cleanup(args, env, http)
         return cmd_deliver(args, env, http)

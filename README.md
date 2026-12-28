@@ -22,12 +22,13 @@
 | `examples/auto-merge-caller.yml` | 贴标与自动合并调用方示例 |
 | `.github/workflows/review-loop-branch-cleanup.yml` | 删除已合并 PR 留下的 head 分支（可选；仅 `workflow_call`，在 `examples/sweep-caller.yml` 里作为第二个 job，见下文） |
 | `ops/review-loop-gate/review_loop_gate/linked_issues.py` | 合并后关闭 PR 关联的 issue（由 auto-merge job 调用，见下文） |
+| `ops/review-loop-gate/review_loop_gate/claude_review.py` | 审查模式 `review_mode`：读 Claude 审查的结果，决定谁的审查算合并条件（见「审查模式」） |
 | `ops/review-loop-gate/review_loop_gate/path_rules.json` | 路径规则（哪些路径算 L3、哪些贴 `infra`）的唯一数据源 |
 | `SECURITY.md` | 威胁模型、必要条件、剩余风险 |
 | `ops/review-loop-gate/` | gate 运行代码（`run_gate.py` 与 `review_loop_gate/`，只用 Python 标准库） |
 | `tests/` | 运行代码的单元测试，加 workflow 与示例的文本契约测试 |
 | `.github/workflows/tests.yml` | 在 PR 与 `main` 上跑 `tests/`（只读，不用 secret） |
-| `.github/workflows/claude-pr-review.yml` | 本 repo 自用（调用方不要引用）：Claude 对本 repo 的 PR 审 1 次并留 1 则留言；不是合并条件，fork PR 不跑，不用 secret。repo variable `CLAUDE_REVIEW_FEDERATION_RULE_ID` 为空时跳过并写 warning |
+| `.github/workflows/claude-pr-review.yml` | 本 repo 自用（调用方不要引用）：Claude 审本 repo PR 的每个 head，各留 1 则留言；fork PR 不跑，不用 secret。它的结果步骤是「审查模式」读取的格式。repo variable `CLAUDE_REVIEW_FEDERATION_RULE_ID` 为空时跳过并写 warning |
 | `REVIEW.md` | 审查规则：威胁模型、P1 规则、不用报的事 |
 | `DESENSE-SCAN.txt` | 去敏扫描记录（不含内部名称） |
 
@@ -135,6 +136,8 @@ POST 正文是签名信封（`review-loop-signed.v1`），按键名排序、紧�
 | `ci_red_stale`／`ci_stuck` | Codex 审完后 CI 红超过 `ci_red_hours`／没有结果超过 `ci_stuck_hours` | owner | 提醒 |
 | `merge_conflict` | 审完、CI 绿，但 PR 合不进 base，超过 `conflict_hours` | owner | 提醒 |
 | `rebase_required` | 审完、CI 绿、`mergeable` 不是 false，但 head 落后 base，且 base 自分岔点后改过的文件与本 PR 改的文件有交集（见下），超过 `conflict_hours`；这时不发 `ready_unmerged`／`approval_needed` | owner（先更新 base：rebase 或把 base merge 进来，再让闸门对新 head 重跑） | 提醒 |
+| `claude_review_missing` | 只在 `review_mode` 为 `both`／`claude`：当前 head 没有可用的 Claude 审查（没有运行、失败、还在跑、读不到，或 PR 改了能影响自己审查的文件），超过 `codex_wait_minutes` | owner | 提醒 |
+| `claude_p1_open` | 只在 `review_mode` 不是 `codex`：最近一次 Claude 审查有 P1，超过 `findings_hours`（已到轮数上限时改发 `round_cap_p1`） | owner | 提醒 |
 | `ready_unmerged` | 审完、无未解决发现、CI 绿或无 CI，超过 `ready_hours`，等级不在 `approval_tiers` | owner | 提醒 |
 | `draft_idle` | draft 超过 `draft_hours` 没有更新 | owner | 提醒 |
 | `round_cap_p1` | 已到上限，还有未解决的 Codex P1（任何一轮） | escalate | 每个 head 一次 |
@@ -226,7 +229,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - PR open、不是 fork、不是 draft、head 是完整 SHA、base 是默认分支、`mergeable` 为 true。
 - 等级不是 L3（`tier_l3`；调用方设 `merge_l3: true` 时不检查这一项）；PR 上没有审批标签（`approval_label`）；没有 `hold_labels` 中的标签（`hold_label`，默认 `do-not-merge,needs-decision,blocked,hold,wip`，不分大小写）。
 - **没有待决项**（`open_decision_items`）：PR 正文里没有未勾选的任务项（`- [ ]`、`* [ ]`、`1. [ ]`，HTML 注释与代码块里的不算，PR 模板的风险分级选项框也不算，见下文）。要把待决事项挂在 PR 上，就写成未勾选的任务项或贴 hold 标签。
-- 恰好一条 Codex 状态标记，`completed` 且针对当前 head；Codex 审过的不同 commit 数不超过该等级的轮数上限（`over_round_cap`）。轮数除了 Codex 的 PR review、`Reviewed commit` 回执和总结评论当前的标记，还读总结评论的**编辑历史**（GraphQL `userContentEdits`）：Codex 没有发现时只原地改写总结评论，下一次改写会抹掉上一轮，所以历史里每个标为 `completed` 的 commit 都算一轮。编辑历史读不到、分页不完整，或与评论本身对不上（有编辑记录但不含当前正文；没有编辑记录但评论的 `updated_at` 不等于 `created_at`）时不合并（`review_rounds_unknown`），绝不按不完整的轮数做决定。结果行带 `rounds=`（读不全时为 `unknown`）和 `cap=`。
+- （`review_mode` 为默认的 `codex` 时；其他模式见「审查模式」）恰好一条 Codex 状态标记，`completed` 且针对当前 head；Codex 审过的不同 commit 数不超过该等级的轮数上限（`over_round_cap`）。轮数除了 Codex 的 PR review、`Reviewed commit` 回执和总结评论当前的标记，还读总结评论的**编辑历史**（GraphQL `userContentEdits`）：Codex 没有发现时只原地改写总结评论，下一次改写会抹掉上一轮，所以历史里每个标为 `completed` 的 commit 都算一轮。编辑历史读不到、分页不完整，或与评论本身对不上（有编辑记录但不含当前正文；没有编辑记录但评论的 `updated_at` 不等于 `created_at`）时不合并（`review_rounds_unknown`），绝不按不完整的轮数做决定。结果行带 `rounds=`（读不全时为 `unknown`）和 `cap=`。
 - **CI 绿**（`none`、`pending`、`unknown`、`red` 都不算；没有 CI 的 repo 永远不会自动合并）。
 - **未解决的 Codex P1 为 0**（读法与 sweep、dependabot-merge 相同；读不全时按保守口径）。`block_on: any` 时标记里 `has_unresolved_findings` 不是 false 也挡。
 - **共用文件已更新 base**：head 落后 base 且 base 自分岔点后改过的文件与本 PR 有交集时不合并（`base_overlap`），先更新 base（rebase 或 merge 皆可）再让闸门重跑；落后但交集未知（compare 读不到，或 base 改了 300 个以上文件）也不合并（`base_overlap_unknown`）。只落后、没有交集照常合并；base 已并入 head（`behind_by` 为 0）视为已更新。读法与 sweep 的 `rebase_required` 相同。
@@ -288,6 +291,65 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 | `infra` | 否 | 是 | `.github/`、`ops/`、`infra/`、`.devcontainer/`、Dockerfile 与 compose 文件 |
 
 规则偏保守：误判成 L3 的代价是等人批准，漏判的代价是自动合并高风险改动。
+
+### 审查模式
+
+输入 `review_mode` 决定谁的审查算合并条件。`review-loop-auto-merge.yml` 与 `review-loop-sweep.yml` 都有这个输入，两边填同一个值。不认识的值是配置错误（exit 2），不合并。
+
+| `review_mode` | 当前 head 需要谁审完 | 谁的未解决 P1 挡住合并 |
+|---|---|---|
+| `codex`（默认） | Codex | Codex |
+| `either` | Codex 或 Claude 任一方 | 两方 |
+| `both` | Codex 与 Claude | 两方 |
+| `claude` | Claude | Claude（不看 Codex 的发现） |
+
+默认的 `codex` 与加入这个输入之前完全相同，也不多读任何 API。其他条件（CI、等级、标签、待决项、base、轮数上限）在四个模式里都一样。Dependabot PR 与 `review-loop-gate.yml` 的通知不受影响，仍只看 Codex。
+
+各种情况的结果（其他条件都成立时）：
+
+| 当前 head 的状态 | `codex` | `either` | `both` | `claude` |
+|---|---|---|---|---|
+| 两方审完，都没有 P1 | 合并 | 合并 | 合并 | 合并 |
+| Codex 审完，Claude 还在跑 | 等 CI（见下） | 等 Claude（`claude_review_in_progress`） | 等 | 等 |
+| Codex 审完，Claude 失败或没有运行 | 合并 | 合并 | 挡（`claude_review_failed`／`no_claude_review`） | 挡 |
+| Claude 审完，Codex 没审完、失败或没有回应 | 挡 | 先等 `either_wait_minutes`（`codex_review_wait`），之后合并 | 挡 | 合并 |
+| 两方都没审完 | 挡 | 挡 | 挡 | 挡 |
+| Codex 有未解决的 P1 | 挡 | 挡 | 挡 | 不看 |
+| Claude 有 P1 | 不看 | 挡（`claude_unresolved_p1`） | 挡 | 挡 |
+| Claude 的结果读不到、格式不对，或 repo 没有 `claude-pr-review.yml`（404） | 不看 | 挡（`claude_review_unknown`） | 挡 | 挡 |
+
+「等 CI」：Claude 的 job 本身是一个 check。它没有结束时，CI 不算绿（`ci_pending`）。
+
+Claude 的 check 只能挡住合并，不能代替 CI：在 `either`／`both`／`claude` 模式里，auto-merge 与 sweep 都不把它的成功算作 CI 绿。没有其他 check 或 status 时，结果是 `ci_none` 或 `ci_pending`，不合并。sweep 补发 gate 通知时仍用 gate 看到的 CI 状态，所以不会重复通知。`codex` 模式的 CI 判断没有改动：那里它与其他 check 一样计入，所以没有 CI 的 repo 若装了这个 workflow，CI 会算绿。
+
+`either` 的等待：
+
+- Claude 有运行记录，所以 gate 知道它是否还在跑，会一直等到它结束。
+- Codex 没有运行记录。gate 分不出「还没开始」与「停机」，只能等一段固定时间：`either_wait_minutes`（0–1440，默认 60）。
+- 计时从以下最晚的时间开始：head 推上来、PR 创建、这个 head 最新一次 Claude 运行创建。任何一个时间不知道，就一直等。
+- 等待期间 Codex 审完了，gate 立即按它的结果决定，不必等满。
+- 等满之后没有新事件。下一次定时运行才合并，所以每小时运行的调用方最多再等约 1 小时。
+- 取舍：等得短，Codex 停机时合并快，但漏掉它稍后报告的 P1 的机会大；等得长则相反。Codex 在合并之后才报告的 P1 不会撤销合并，要有人另外处理。
+
+Claude 的结果从哪里读：
+
+- 只读 GitHub Actions 的运行记录：调用方 `.github/workflows/claude-pr-review.yml` 的 `pull_request` 运行，名为 `claude-pr-review` 的 job，以及 job 里哪一个结果步骤成功。留言与 check 都不读，因为调用方的任何 workflow 都能用 `github-actions[bot]` 写它们。
+- 三个结果步骤，名称必须完全相同，审完时恰好一个成功：`Result: reviewed, no findings`、`Result: reviewed, no P1`、`Result: reviewed, P1 found`。没有审完时一个都不能成功。job 之后变成 `cancelled` 或 `failure` 时，已成功的 `P1 found` 仍然算，另外两个不算。审查找到 P1 但留言失败时，`P1 found` 仍要成功，否则 `either` 会漏掉这个 P1。写法见本 repo 的 `claude-pr-review.yml`。
+- 运行必须属于这个 PR：同一 repo 的分支、分支名相同、运行标题（`run-name`）是 `Claude PR Review #<PR 编号>`、在 PR 创建之后，而且 `head_sha` 等于当前 head 的完整 SHA。旧 head 的审查不算审完。
+- 当前 head 有多个结果时，以最新的为准。所以误报的 P1 可以重跑审查来更新。重跑失败时，先前的 P1 仍然算。
+- 只有对当前 head 的审查能清除 P1。当前 head 还没有结果时，任何旧 head 报过的 P1 都仍然挡住合并，即使中间某个 head 的审查没有 P1。
+- PR 改了能影响自己审查的文件时，Claude 的「没有 P1」不可信。这些文件是 `.github/workflows/`、`.github/actions/`，以及任何目录里的 `CLAUDE.md`、`CLAUDE.local.md`、`AGENTS.md`、`.claude/`、`.gitattributes`、`.gitmodules`。这时 Claude 的结果不算审完（`claude_review_untrusted`），但 P1 仍然算，之后的「没有 P1」也不能清除它。`either` 要靠 Codex（有过 P1 时要由人合并，或先撤回这些文件的改动）；`both` 与 `claude` 要由人合并。
+- 轮数上限：`either`／`both` 计两方审过的不同 commit；`claude` 只计 Claude 审过的。
+- `block_on: any`：算数的审查不能有任何未解决的发现。Claude 必须是 `no findings`（`claude_unresolved_findings`）。`either` 只凭 Claude 合并时，Codex 标记若写明有未解决发现，或多于一条，仍然挡。
+
+调用方改用其他模式之前要先做：
+
+1. 让 `claude-pr-review.yml` 在每次 push 时也跑（`synchronize`、`reopened`），并加上 `run-name` 与三个结果步骤。
+2. 审查规则（`REVIEW.md`）从 merge base 读，不从 PR 读。
+3. auto-merge 的 `workflow_run` 清单加上 `Claude PR Review`。不要把它放进 `own_workflows`。
+4. `uses:` 与 `gate_ref` 两个 SHA 一起升级，再设 `review_mode`。只升一个时，新输入可能不起作用。
+
+回滚：把 `review_mode` 改回 `codex`，或删掉这一行。
 
 ### 接入
 
@@ -361,7 +423,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - 规则不比对 `sub`。本 repo 启用了 immutable subject，所以 `sub` 是 `repo:<owner>@<owner_id>/<repo>@<repo_id>:pull_request`，不是旧格式 `repo:<owner>/<repo>:pull_request`。只写旧格式的规则不会匹配。
 - 两个数字 id 不随改名而变。repo 改名或转移后，名称类 claim 会变，要同步更新规则。
 - 查看本 repo 的 `sub` 前缀：`gh api repos/<owner>/<repo>/actions/oidc/customization/sub`。
-- 审查只在 PR 的 `opened` 与 `ready_for_review` 时开始。改了规则后要再试一次，把 PR 转为 draft 再转回 ready。
+- 审查在 PR 的 `opened`、`reopened`、`synchronize`（每次 push）与 `ready_for_review` 时开始。新的 push 会取消旧 head 的审查。改了规则后要再试一次，重跑该次运行即可。
 - 换 token 失败时 check 仍是绿色。原因写在该次运行的 warning 里。
 
 ## 仓库设置

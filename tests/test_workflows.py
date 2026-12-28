@@ -2,9 +2,16 @@
 
 import pathlib
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "ops" / "review-loop-gate"))
+
+from review_loop_gate import claude_review  # noqa: E402
+
 WF = ROOT / ".github" / "workflows"
 SECRETS = ("REVIEW_LOOP_WEBHOOK", "REVIEW_LOOP_WEBHOOK_KEY", "REVIEW_LOOP_SIGNING_KEY")
 SECRET_LINE = re.compile(r"^\s+([A-Z_]+): \$\{\{ secrets\.([A-Z_]+) \}\}$", re.M)
@@ -165,8 +172,9 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
 
     def test_only_pull_request_starts_it_and_fork_draft_and_bot_prs_are_skipped(self):
         on = self.text[self.text.index("\non:\n"):self.text.index("\npermissions: {}\n")]
+        self.assertIn("  group: claude-pr-review-${{ github.event.pull_request.number }}\n  cancel-in-progress: true\n", self.text)
         self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):", on), ["pull_request"])
-        self.assertIn("    types: [opened, ready_for_review]", on)
+        self.assertIn("    types: [opened, reopened, synchronize, ready_for_review]", on)
         self.assertNotIn("pull_request_target", self.text)
         self.assertIn("    if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == "
                       "github.repository && github.event.pull_request.user.type != 'Bot' }}\n", self.text)
@@ -189,7 +197,52 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
     def test_claude_gets_only_read_tools_inside_the_checkout(self):
         self.assertIn('--restricted --permission-mode dontAsk --tools "Read,Grep,Glob" \\\n', self.text)
         self.assertNotIn("allowedTools", self.text)
+        self.assertIn("          CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1'\n", self.text)
         self.assertIn("env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL", self.text)
+
+    def test_a_pr_cannot_hide_its_diff_with_gitattributes_or_gitmodules(self):
+        """Run the git commands of the workflow on a repository whose head tries to hide its change."""
+        commands = re.findall(r"(?m)^          (git (?:diff|log) .+)$", self.text)
+        self.assertEqual(len(commands), 2, commands)
+        script = """set -euo pipefail
+        git() { command git -c user.name=a -c user.email=none -c commit.gpgsign=false "$@"; }
+        git init -q .; echo one > f.txt; git add f.txt
+        git update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,mod
+        git commit -qm base; sha=$(git rev-parse HEAD)
+        echo '* -diff' > .gitattributes; echo HIDDEN-CHANGE >> f.txt
+        printf '[submodule "mod"]\\n\\tpath = mod\\n\\turl = ./x\\n\\tignore = all\\n' > .gitmodules
+        git add .gitattributes .gitmodules f.txt
+        git update-index --cacheinfo 160000,2222222222222222222222222222222222222222,mod
+        git commit -qm change; mkdir .claude-pr-review
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"HOME": tmp, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}
+            work = pathlib.Path(tmp) / "repo"
+            work.mkdir()
+            subprocess.run(["/bin/bash", "-c", script + "\n".join(commands)], cwd=work, env=env, check=True, capture_output=True)
+            diff = read(work / ".claude-pr-review" / "changes.diff")
+            log = read(work / ".claude-pr-review" / "commits.txt")
+        self.assertIn("+HIDDEN-CHANGE", diff)
+        self.assertIn("+Subproject commit " + "2" * 40, diff)
+        self.assertNotIn("Binary files", diff)
+        self.assertRegex(log, r"(?m)^ mod +\|")
+
+    def test_the_review_rules_come_from_the_merge_base(self):
+        self.assertIn('git show "$sha:REVIEW.md" > .claude-pr-review/REVIEW.md\n', self.text)
+        self.assertIn("            Read .claude-pr-review/REVIEW.md first", self.text)
+
+    def test_the_result_steps_are_the_ones_the_gate_reads(self):
+        self.assertEqual(pathlib.PurePosixPath(claude_review.WORKFLOW_PATH).name, "claude-pr-review.yml")
+        self.assertIn("  %s:\n    name: %s\n" % (claude_review.JOB_NAME, claude_review.JOB_NAME), self.text)
+        self.assertIn("\nrun-name: '%s'" % claude_review.RUN_TITLE.replace("%d", "${{ github.event.pull_request.number }}"), self.text)
+        self.assertNotIn("outputs.result", self.text)  # github-script overwrites its own output "result"
+        steps = self.text[self.text.index("      - name: 'Result: "):self.text.index("      - name: Show a failed review")]
+        self.assertEqual(steps, "".join(
+            "      - name: '%s'\n        if: ${{ %ssteps.comment.outputs.verdict == '%s' }}\n"
+            "        run: 'true'\n" % (name, "" if verdict == claude_review.P1 else "steps.comment.outcome == 'success' && ", verdict)
+            for name, verdict in claude_review.RESULT_STEPS.items()) + "\n")
+        self.assertLess(self.text.index("core.setOutput('verdict'"), self.text.index("issues.createComment("))  # a failed comment keeps a P1
+        self.assertIn("core.setOutput('verdict', of('P1').length ? 'p1' : findings.length ? 'no_p1' : 'none');", self.text)
 
 
 if __name__ == "__main__":

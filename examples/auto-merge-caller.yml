@@ -6,7 +6,7 @@ name: Auto Merge
 on:
   pull_request: {types: [opened, synchronize, reopened, ready_for_review, edited, labeled, unlabeled]}
   issue_comment: {types: [created, edited]}
-  workflow_run: {workflows: ["<CI_WORKFLOW_NAME>"], types: [completed]}
+  workflow_run: {workflows: ["<CI_WORKFLOW_NAME>"], types: [completed]}  # review_mode not codex: add "Claude PR Review"
   schedule:
     - cron: "47 * * * *"  # hourly: with more than 50 open PRs each run takes the next window of 50
   workflow_dispatch:
@@ -37,5 +37,9 @@ jobs:
       # After the merges the job closes the open issues that merged PRs link as "closes" (README
       # "合并后关闭关联 issue"). It needs issues: write, which is already granted above. To turn it off:
       # close_linked_issues: false
+      # Whose review counts: codex (default), either, both or claude. Read README "审查模式" first: the
+      # repository needs a claude-pr-review.yml with the 3 result steps. Give the sweep the same values.
+      # review_mode: either
+      # either_wait_minutes: 60
       pr_number: ${{ format('{0}', github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || '') }}
       dry_run: ${{ inputs.dry_run == true }}
