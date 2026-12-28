@@ -270,7 +270,6 @@ class Gather(unittest.TestCase):
 
     def test_no_review_failed_and_running(self):
         self.assertEqual(self.state([]), (cr.MISSING, None, False))
-        self.assertEqual(self.state(ApiError("x", status=404)), (cr.MISSING, None, False))
         self.assertEqual(self.state([run()], {1: [job(None)]}), (cr.FAILED, None, False))  # green job, no result step
         self.assertEqual(self.state([run(conclusion="cancelled")], {1: [job(conclusion="cancelled")]}), (cr.FAILED, None, False))
         self.assertEqual(self.state([run(status="queued", conclusion=None)], {1: []}), (cr.IN_PROGRESS, None, False))
@@ -365,7 +364,7 @@ class Gather(unittest.TestCase):
     def test_unreadable_or_odd_payloads_are_unknown(self):
         two = job()
         two["steps"] = [{"name": n, "conclusion": "success"} for n in cr.RESULT_STEPS]
-        cases = [(ApiError("x"), {}), ([run()], {1: ApiError("x")}), ([None], {}), ([run(created_at=None)], {}), ([run(id="1")], {}),
+        cases = [(ApiError("x"), {}), (ApiError("x", status=404), {}), ([run()], {1: ApiError("x", status=404)}), ([run()], {1: ApiError("x")}), ([None], {}), ([run(created_at=None)], {}), ([run(id="1")], {}),
                  ([run()], {1: [None]}), ([run()], {1: [two]}), ([run()], {1: [job(steps=None)]}), ([run()], {1: [job(completed_at="x")]})]
         for runs, jobs in cases:
             self.assertEqual(self.state(runs, jobs), (cr.UNKNOWN, None, None), (runs, jobs))
@@ -448,6 +447,15 @@ class AutoMergeEndToEnd(unittest.TestCase):
         self.gh.fail[("GET", self.RUNS)] = 500
         for mode in ("either", "both", "claude"):
             self.assertEqual(self.result(mode), "skip:claude_review_unknown", mode)
+
+    def test_a_404_for_the_runs_does_not_hide_a_p1(self):
+        self.add([run()], {1: [job(cr.P1)]})
+        self.assertEqual(self.result("either"), "skip:claude_unresolved_p1")
+        del self.gh.routes[self.RUNS]  # the fake answers 404
+        for mode in ("either", "both", "claude"):
+            self.assertEqual(self.result(mode), "skip:claude_review_unknown", mode)
+        self.assertEqual(self.gh.puts, [])
+        self.assertEqual(self.result("codex"), "merged")
 
     def test_the_default_mode_makes_no_new_call(self):
         self.add([run()], {1: [job(cr.P1)]})

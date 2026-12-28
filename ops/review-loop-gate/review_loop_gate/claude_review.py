@@ -114,12 +114,7 @@ def _job_verdict(job):
 
 def _pr_runs(api_get, repo, pr, branch, created_at):
     path = "/repos/%s/actions/workflows/%s/runs?event=pull_request&branch=%s" % (repo, WORKFLOW_FILE, quote(branch, safe=""))
-    try:
-        items = paged(api_get, path, key="workflow_runs")
-    except ApiError as exc:
-        if exc.status == 404:  # the repository has no such workflow
-            return []
-        raise
+    items = paged(api_get, path, key="workflow_runs")  # a 404 too is "unknown": an existing P1 may be behind it
     out = []
     for run in items:
         if not isinstance(run, dict):
@@ -156,7 +151,7 @@ def gather(api_get, repo, facts):
     """The Claude facts of one PR: {"status", "findings", "p1", "at", "since", "commits", "untrusted"}.
 
     status, for the live head: reviewed (its newest result), in_progress (a run has not ended), failed (runs
-    ended, none has a result), missing (no run), unknown (unreadable or odd payload: fail closed).
+    ended, none has a result), missing (no run), unknown (unreadable, no such workflow, or odd payload: fail closed).
     p1: only a trusted result on the live head clears a P1: there the newest result decides. Else any P1 of
     any head stays open. A clean result of an earlier head is no proof: that head may have changed the
     workflow, also when the PR no longer does. Every attempt of a run is read, so a failed

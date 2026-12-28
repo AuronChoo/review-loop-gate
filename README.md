@@ -316,7 +316,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 | 两方都没审完 | 挡 | 挡 | 挡 | 挡 |
 | Codex 有未解决的 P1 | 挡 | 挡 | 挡 | 不看 |
 | Claude 有 P1 | 不看 | 挡（`claude_unresolved_p1`） | 挡 | 挡 |
-| Claude 的结果读不到或格式不对 | 不看 | 挡（`claude_review_unknown`） | 挡 | 挡 |
+| Claude 的结果读不到、格式不对，或 repo 没有 `claude-pr-review.yml`（404） | 不看 | 挡（`claude_review_unknown`） | 挡 | 挡 |
 
 「等 CI」：Claude 的 job 本身是一个 check。它没有结束时，CI 不算绿（`ci_pending`）。
 
