@@ -1,5 +1,6 @@
 """Text contracts of the reusable workflows, the caller examples and the test workflow."""
 
+import os
 import pathlib
 import re
 import subprocess
@@ -200,32 +201,108 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         self.assertIn("          CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1'\n", self.text)
         self.assertIn("env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL", self.text)
 
-    def test_a_pr_cannot_hide_its_diff_with_gitattributes_or_gitmodules(self):
-        """Run the git commands of the workflow on a repository whose head tries to hide its change."""
-        commands = re.findall(r"(?m)^          (git (?:diff|log) .+)$", self.text)
-        self.assertEqual(len(commands), 2, commands)
+    def diff_files(self, setup, bash="/bin/bash", locale="C"):
+        """Run the diff commands of the workflow in a new repository. setup makes 2 commits and sets $sha to the first.
+        Returns (changes.diff, commits.txt), 1 character for each byte."""
+        block = re.search(r"(?ms)^          (?:export LC_ALL=[^\n]+\n +)?options=\(.+>> \.claude-pr-review/commits\.txt$", self.text).group()
         script = """set -euo pipefail
         git() { command git -c user.name=a -c user.email=none -c commit.gpgsign=false "$@"; }
-        git init -q .; echo one > f.txt; git add f.txt
-        git update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,mod
-        git commit -qm base; sha=$(git rev-parse HEAD)
-        echo '* -diff' > .gitattributes; echo HIDDEN-CHANGE >> f.txt
-        printf '[submodule "mod"]\\n\\tpath = mod\\n\\turl = ./x\\n\\tignore = all\\n' > .gitmodules
-        git add .gitattributes .gitmodules f.txt
-        git update-index --cacheinfo 160000,2222222222222222222222222222222222222222,mod
-        git commit -qm change; mkdir .claude-pr-review
+        git init -q .
         """
         with tempfile.TemporaryDirectory() as tmp:
-            env = {"HOME": tmp, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}
+            env = {"HOME": tmp, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": locale}
             work = pathlib.Path(tmp) / "repo"
             work.mkdir()
-            subprocess.run(["/bin/bash", "-c", script + "\n".join(commands)], cwd=work, env=env, check=True, capture_output=True)
-            diff = read(work / ".claude-pr-review" / "changes.diff")
-            log = read(work / ".claude-pr-review" / "commits.txt")
-        self.assertIn("+HIDDEN-CHANGE", diff)
-        self.assertIn("+Subproject commit " + "2" * 40, diff)
-        self.assertNotIn("Binary files", diff)
-        self.assertRegex(log, r"(?m)^ mod +\|")
+            run = subprocess.run([bash, "-c", script + setup + "\nmkdir .claude-pr-review\n" + block], cwd=work, env=env, capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return tuple((work / ".claude-pr-review" / name).read_text(encoding="latin-1") for name in ("changes.diff", "commits.txt"))
+
+    def test_a_pr_cannot_hide_its_diff_with_gitattributes_or_gitmodules(self):
+        diff, log = self.diff_files(r"""
+        git config diff.external 'echo EXTERNAL-DIFF'; git config diff.conv.textconv 'echo TEXTCONV'
+        echo one > f.txt; echo one > a.conv; printf 'OLD\0' > old.png; git add .
+        git update-index --add --cacheinfo 160000,1111111111111111111111111111111111111111,mod
+        git commit -qm base; sha=$(git rev-parse HEAD)
+        printf '* -diff\n*.conv diff=conv\n' > .gitattributes; echo HIDDEN-CHANGE >> f.txt; echo CONV-CHANGE >> a.conv
+        printf '[submodule "mod"]\n\tpath = mod\n\turl = ./x\n\tignore = all\n' > .gitmodules
+        mkdir sub; echo '*.md binary' > sub/.gitattributes; echo NESTED-CHANGE > sub/a.md; echo TEXT-IN-PNG > text.png
+        echo TEXT-REPLACES-BINARY > old.png
+        git add .gitattributes .gitmodules f.txt a.conv sub text.png old.png
+        git update-index --cacheinfo 160000,2222222222222222222222222222222222222222,mod
+        git commit -qm change
+        """)
+        for text in ("+HIDDEN-CHANGE", "+CONV-CHANGE", "+NESTED-CHANGE", "+TEXT-IN-PNG", "+TEXT-REPLACES-BINARY",
+                     "+Subproject commit " + "2" * 40):
+            self.assertEqual(diff.count(text), 1, text)
+        for text in ("EXTERNAL-DIFF", "TEXTCONV"):
+            self.assertNotIn(text, diff)
+        self.assertEqual(re.findall(r"(?m)^Binary files .+$", diff), ["Binary files a/old.png and b/old.png differ"])
+        for pattern in (r"^ mod +\|", r"^ f\.txt +\| +1 \+$"):  # in the log and in the list for all commits
+            self.assertEqual(len(re.findall("(?m)" + pattern, log)), 2, log)
+
+    def test_only_a_binary_image_is_left_out_of_the_diff(self):
+        diff, log = self.diff_files(r"""
+        printf 'OLD\0\n' > 'was [x].png'; cp 'was [x].png' gone.png; cp 'was [x].png' 'was x.png'
+        { printf '\0\n'; seq 200; } > in.png; { printf '\0\n'; seq 300 500; } > out.png; seq 600 800 > words.txt
+        git add .; git commit -qm base; sha=$(git rev-parse HEAD)
+        printf '\211PNG\r\n\032\n\0\0\0\rIHDR\nRAW-BYTES\n' > real.PNG
+        echo TEXT-IN-PNG > text.png; echo TEXT-REPLACES-BINARY > 'was [x].png'; git rm -q gone.png
+        printf '# \0\necho NUL-SCRIPT\n' > nul.py; printf '\377\376W\0I\0D\0E\0\n\0' > wide.txt
+        git mv in.png in2.png; { seq 200; echo RENAMED-IN-LIST; } > in2.png
+        git mv out.png out.sql; { seq 300 500; echo RENAMED-OUT-OF-LIST; } > out.sql
+        git mv words.txt words.png; echo RENAMED-INTO-LIST >> words.png
+        mkdir dir.png; echo TEXT-IN-DIRECTORY > dir.png/a.txt
+        git add .; git commit -qm change
+        printf '\0merged' > merged.png; git add merged.png
+        side=$(git commit-tree "$sha^{tree}" -p "$sha" -m side)
+        git update-ref HEAD "$(git commit-tree "$(git write-tree)" -p HEAD -p "$side" -m merge)"
+        """)
+        for text in ("TEXT-IN-PNG", "TEXT-REPLACES-BINARY", "echo NUL-SCRIPT", "W\0I\0D\0E\0", "RENAMED-IN-LIST", "RENAMED-OUT-OF-LIST",
+                     "RENAMED-INTO-LIST", "TEXT-IN-DIRECTORY"):
+            self.assertRegex(diff, r"(?m)^\+(\xff\xfe)?" + re.escape(text))
+        self.assertNotIn("RAW-BYTES", diff)
+        new = ["/dev/null and b/merged.png", "/dev/null and b/real.PNG"]
+        want = ["a/gone.png and /dev/null", "a/in.png and /dev/null", new[0], "a/out.png and /dev/null", new[1],
+                "a/was [x].png and b/was [x].png"] + new
+        # not "was x.png": it did not change, and the pattern "was [x].png" matches it
+        self.assertEqual(re.findall(r"(?m)^Binary files (.+) differ$", diff), want)
+        self.assertEqual(len(re.findall(r"(?m)^ real\.PNG +\| +Bin 0 -> 27 bytes$", log)), 2, log)
+        self.assertRegex(log, r"(?m)^ merged\.png +\| +Bin 0 -> 7 bytes$")  # only the list for all commits has it
+
+    def test_the_list_of_names_that_may_be_left_out_is_exact(self):
+        """A type that a program runs, such as sh or svg, would hide a script again. A new type needs a decision."""
+        self.assertEqual(re.findall(r"(?m)^          for type in (.+); do$", self.text),
+                         ["png jpg jpeg gif webp ico bmp woff woff2 ttf otf pdf"])
+
+    def test_the_diff_without_a_binary_image_has_only_the_changed_files(self):
+        """Without -r, GNU xargs runs git with no path, which shows the whole tree. BSD xargs never does, hence the text check."""
+        diff, _ = self.diff_files("""
+        echo UNCHANGED > a.txt; git add .; git commit -qm base; sha=$(git rev-parse HEAD); echo NEW > b.txt; git add .; git commit -qm change
+        """)
+        self.assertIn("+NEW", diff)
+        self.assertNotIn("UNCHANGED", diff)
+        self.assertIn(" xargs -0 -r git --literal-pathspecs ", self.text)
+
+    def test_a_path_that_is_not_utf8_hides_no_file_in_bash_5(self):
+        """In a UTF-8 locale, `read -d ''` of bash 5 takes the NUL after an incomplete character as a part of it."""
+        bash = os.environ.get("REVIEW_LOOP_TEST_BASH") or "/bin/bash"  # macOS has bash 3.2, without the fault
+        version = subprocess.run([bash, "-c", "echo $BASH_VERSINFO"], env={}, capture_output=True, text=True).stdout.strip()
+        if int(version) < 5:
+            self.skipTest("needs bash 5 or later, %s is version %s; set REVIEW_LOOP_TEST_BASH" % (bash, version))
+        probe = r"x=$(printf '\303\251'); echo ${#x}"  # 1 character in UTF-8, 2 in another locale
+        found = [name for name in ("C.UTF-8", "en_US.UTF-8")
+                 if subprocess.run([bash, "-c", probe], env={"LC_ALL": name}, capture_output=True, text=True).stdout == "1\n"]
+        if not found:
+            self.skipTest("needs the locale C.UTF-8 or en_US.UTF-8")
+        # Without LC_ALL=C, the last path (backslash, 0xC3, backslash, ".png") loses its new text. The others do not.
+        diff, _ = self.diff_files(r"""
+        old=$(printf 'OLD\0\n' | git hash-object -w --stdin); new=$(echo NOT-HIDDEN | git hash-object -w --stdin)
+        add() { for path; do printf "100644 $blob\t$path\0"; done | git update-index -z --index-info; }  # APFS refuses such names
+        blob=$old; add b.sql b.png 'a\303.png' '\377\376\\t\303.png' '\\\303\\.png'; git commit -qm base; sha=$(git rev-parse HEAD)
+        blob=$new; add 'a\303' b.sql b.png 'a\303.png' '\377\376\\t\303.png' '\\\303\\.png'; git commit -qm change
+        """, bash, found[0])
+        self.assertEqual(len(re.findall(r"(?m)^\+NOT-HIDDEN$", diff)), 6, diff)
+        self.assertLess(self.text.index("          export LC_ALL=C "), self.text.index("          git diff "))
 
     def test_the_review_rules_come_from_the_merge_base(self):
         self.assertIn('git show "$sha:REVIEW.md" > .claude-pr-review/REVIEW.md\n', self.text)

@@ -42,6 +42,7 @@
   - `claude_block_on` 为 `p1`（`block_on` 为默认的 `p1` 时，不设也是这样）时，Claude 的 P2、P3 不挡合并。严重程度由 Claude 判断，PR 内容可能误导它把 P1 写成 P2。`any` 会挡住每个有发现的结果，但挡不住「没有发现」的误判。Claude 报的 P1 不受这个输入影响；值不合法时不合并。
   - 有 repo 写权限的人可以绕过：例如用同一分支对另一个含恶意 workflow 的 base 开 PR，或删除有 P1 的运行记录。
   - 改了 PR 的 base 之后，同一 head 先前的审查仍然算。Codex 的审查也是这样。
+  - 名称是图片、字体或 PDF（清单在 `claude-pr-review.yml`），而且前 8000 字节里有 NUL 的文件，在给 Claude 的 diff 里只有一行 `Binary files … differ`（大小在 `commits.txt`）。这种文件里若藏了脚本，内容不会出现在 diff。执行它的那一行只有在同一个 PR 里新增或改动时才会出现（那一行也在这种文件里时除外）。base 已有载入程序时（例如 `bash x.png`，或用 glob 载入整个目录），PR 只换或只加这种文件，diff 就只有 `Binary files … differ` 那一行。prompt 要求 Claude 也检查没有改动的程序，但这靠模型遵守，不是强制。其他名称的文件一律以文本输出，包括含 NUL 的脚本与 UTF-16 文本。
   - workflow 的来源只按 PR 当前的改动文件判断。堆叠 PR（base 是另一个 PR 的分支）的审查 workflow 可能来自那个 base，而不在本 PR 的改动文件里。base 改回默认分支后，同一 head 在旧 base 上得到的结果仍然算。
   - `REVIEW.md` 从 merge base 读，而作者能选分叉点。从较旧的 commit 分叉，就会用较旧的规则审查。
   - 对同一个 head 重跑审查，或关闭再重开 PR，得到「没有 P1」就会清除先前的 P1，不需要改代码。这是设计：误报要能这样清除。但模型每次结果可能不同，反复重跑也可能清除真的 P1。
