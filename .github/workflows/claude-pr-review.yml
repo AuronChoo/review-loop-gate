@@ -33,7 +33,7 @@ jobs:
       pull-requests: write
       id-token: write
     env:
-      CLAUDE_REVIEW_MODEL: claude-opus-5-6
+      CLAUDE_REVIEW_MODEL: claude-sonnet-5-6
     steps:
       # continue-on-error is on each step, not on the job: with the job-level key the check run itself
       # stays red, and the merge gate reads check runs.
@@ -180,8 +180,8 @@ jobs:
           printf '%s' "$PROMPT" | env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
             timeout 14m "$RUNNER_TEMP/claude-bin/claude" -p \
             --model "$CLAUDE_REVIEW_MODEL" \
-            --max-turns 60 \
-            --max-budget-usd 5 \
+            --max-turns 30 \
+            --max-budget-usd 1 \
             --restricted --permission-mode dontAsk --tools "Read,Grep,Glob" \
             --strict-mcp-config --no-session-persistence \
             --output-format json --json-schema "$SCHEMA" > "$RUNNER_TEMP/claude-review.json" || code=$?
