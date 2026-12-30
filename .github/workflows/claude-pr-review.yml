@@ -103,8 +103,8 @@ jobs:
         timeout-minutes: 6
         env:
           # linux-x64, the platform of the ubuntu-24.04 runner. The hash is the one in Anthropic's release manifest.
-          CLAUDE_VERSION: 2.1.345
-          CLAUDE_SHA256: ae700e8ead0ca546017716bb07d708b13647de63e0cb9218eed14f3ec59139d6
+          CLAUDE_VERSION: 2.1.358
+          CLAUDE_SHA256: b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/claude-bin"
