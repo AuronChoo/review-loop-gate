@@ -847,5 +847,107 @@ class SweepModes(unittest.TestCase):
         self.assertEqual(tsw.planned(f, tsw.cfg(review_mode="either"))["claude"], {"status": "reviewed", "p1": False, "untrusted": False})
 
 
+class SweepSaysClaudeIsUnknown(unittest.TestCase):
+    """An unreadable Claude review holds back ready_unmerged, so the sweep must name it. It once was silent."""
+
+    RUNS = cr_runs_path()
+    JOBS = "/repos/%s/actions/runs/1/jobs" % REPO
+
+    def setUp(self):
+        self.gh = tsw.FakeGitHub()
+        self.pr = self.gh.routes["/repos/%s/pulls/7" % REPO]
+        self.pr.update(created_at=iso(tsw.NOW - 11 * H), user={"login": "human", "type": "User"})
+        self.pr["head"]["ref"] = "feature"
+        self.pr["base"] = {"ref": "main", "repo": {"full_name": REPO, "default_branch": "main"}}
+        self.gh.routes["/repos/%s/pulls?state=open" % REPO] = [self.pr]
+        summary = self.gh.routes["/repos/%s/issues/7/comments" % REPO][0]
+        summary["body"] = summary["body"].replace("true", "false")
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.good = {"workflow_runs": [run(sha=tsw.HEAD, at=tsw.NOW - 9 * H, display_title="Claude PR Review #7")]}
+        self.replies = {self.RUNS: self.good, self.JOBS: {"jobs": [job(at=tsw.NOW - 8 * H)]}}
+
+    def http(self, method, url, headers, body=None):
+        path = url.replace("https://api.github.com", "").split("?")[0]
+        if path not in self.replies:
+            return self.gh(method, url, headers, body)
+        reply = self.replies[path]
+        if isinstance(reply, Exception):
+            raise reply
+        if isinstance(reply, int):
+            return reply, b""
+        return 200, reply if isinstance(reply, bytes) else json.dumps(reply).encode("utf-8")
+
+    def plan(self, mode="either"):
+        """(exit code, plan, log lines, step summary) of one sweep-plan."""
+        out, summary = os.path.join(self.tmp.name, "plan.json"), os.path.join(self.tmp.name, "summary.md")
+        pathlib.Path(summary).write_text("", encoding="utf-8")
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            rc = run_gate.main(["sweep-plan", "--out", out], env=tsw.env(REVIEW_LOOP_REVIEW_MODE=mode, GITHUB_STEP_SUMMARY=summary), http=self.http)
+        plan = json.loads(pathlib.Path(out).read_text(encoding="utf-8"))
+        return rc, plan, log.getvalue().splitlines(), pathlib.Path(summary).read_text(encoding="utf-8")
+
+    def after_the_gate_event(self):
+        """Record the gate event on the head, so that the next plan is about reminders."""
+        self.plan()
+        with contextlib.redirect_stdout(io.StringIO()):
+            run_gate.main(["sweep-deliver", "--in", os.path.join(self.tmp.name, "plan.json")], env=tsw.env(), http=self.http)
+
+    def test_every_failure_is_named_and_counted(self):
+        self.after_the_gate_event()
+        head = tsw.HEAD[:12]
+        for path, reply, why in (
+            (self.RUNS, 500, "runs_http_500"), (self.RUNS, 403, "runs_http_403"), (self.RUNS, 404, "runs_http_404"),
+            (self.RUNS, TimeoutError(), "runs_no_answer"), (self.RUNS, b"<html>", "runs_no_answer"),
+            (self.RUNS, {"x": 1}, "runs_bad_payload"), (self.RUNS, {"workflow_runs": [None]}, "runs_bad_payload"),
+            (self.JOBS, 403, "jobs_http_403"), (self.JOBS, 404, "jobs_http_404"), (self.JOBS, TimeoutError(), "jobs_no_answer"),
+            (self.JOBS, {"jobs": [job(steps=None)]}, "jobs_bad_payload"),
+        ):
+            good, self.replies[path] = self.replies[path], reply
+            rc, plan, log, summary = self.plan()
+            self.replies[path] = good
+            line = "pr=7 head=%s claude=unknown why=%s" % (head, why)
+            self.assertEqual(log, [
+                "review-loop-sweep: pr=7 head=%s plan=none why=codex_completed_no_ci" % head,
+                "review-loop-sweep: " + line,
+                "review-loop-sweep: claude_unknown=1",
+                "dependabot: open=0 behind=0 unresponsive=0 stale_30d=0",
+                "review-loop-sweep: planned=0 deferred=0 dropped_prs=0 read_errors=0",
+            ], why)
+            self.assertIn("- `%s`\n- `claude_unknown=1`\n" % line, summary)
+            self.assertEqual((rc, plan["items"], plan["claude_unknown"], plan["read_errors"]), (0, [], 1, 0), why)
+
+    def test_a_normal_run_prints_what_it_always_printed(self):
+        self.after_the_gate_event()
+        want = [
+            "review-loop-sweep: pr=7 head=%s plan=ready_unmerged why=owner" % tsw.HEAD[:12],
+            "dependabot: open=0 behind=0 unresponsive=0 stale_30d=0",
+            "review-loop-sweep: planned=1 deferred=0 dropped_prs=0 read_errors=0",
+        ]
+        for runs in (self.good, {"workflow_runs": []}):  # reviewed; no run at all is "missing", not "unknown"
+            self.replies[self.RUNS] = runs
+            rc, plan, log, summary = self.plan()
+            self.assertEqual((rc, log), (0, want))
+            self.assertNotIn("claude_unknown", plan)
+            self.assertNotIn("claude", summary)
+
+    def test_it_is_said_also_when_the_gate_event_is_sent_again(self):
+        self.replies[self.RUNS] = 500
+        _rc, plan, log, _summary = self.plan()
+        self.assertEqual([i["mode"] for i in plan["items"]], ["gate"])
+        self.assertIn("review-loop-sweep: claude_unknown=1", log)
+
+    def test_nothing_is_said_when_the_claude_review_is_not_read(self):
+        self.replies[self.RUNS] = 500
+        self.assertNotIn("claude", "\n".join(self.plan(mode="codex")[2]))
+        self.pr["head"] = dict(self.pr["head"], repo={"full_name": "mallory/widgets"})  # a fork
+        self.assertNotIn("claude", "\n".join(self.plan()[2]))
+
+    def test_missing_pr_facts_have_their_own_reason(self):
+        got = cr.gather(None, REPO, {"pr": 1, "head_sha": HEAD, "head_ref": "feature", "created_at": NOW, "files": None})
+        self.assertEqual((got["status"], got["unknown_why"]), (cr.UNKNOWN, "pr_facts"))
+
+
 if __name__ == "__main__":
     unittest.main()
