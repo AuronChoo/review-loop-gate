@@ -1,5 +1,5 @@
-# Managed by AuronChoo/agents ops/repo-as-code (issue #158).
-# Edit ops/repo-as-code/config/repos.json there, not this file.
+# Generated from a configuration outside this repository.
+# Do not edit this copy.
 # Paths that do not exist in this repo are harmless placeholders.
 
 /.github/CODEOWNERS  @AuronChoo

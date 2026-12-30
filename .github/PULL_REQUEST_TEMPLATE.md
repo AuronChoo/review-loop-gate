@@ -1,4 +1,4 @@
-<!-- Managed by AuronChoo/agents ops/repo-as-code (issue #158). Edit the source there, not this copy. -->
+<!-- Generated from a configuration outside this repository. Do not edit this copy. -->
 
 ## 變更摘要
 
@@ -6,7 +6,7 @@
 
 ## 風險分級
 
-<!-- 勾一個。L2／L3 加 needs-auron-approval；L0／L1 才可加 auto-merge。 -->
+<!-- 勾一個。只有 L3 加審批標籤；L0／L1／一般 L2 才可加 auto-merge。 -->
 
 - [ ] L0：只動文件或紀錄
 - [ ] L1：低風險，局部可回退

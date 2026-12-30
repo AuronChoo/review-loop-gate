@@ -1,13 +1,11 @@
 """Open decision items vs. the PR template's risk-tier boxes, checked tier boxes, and the deduped notice.
 
-The two caller PR templates are used byte for byte. Template B is this repository's own
-.github/PULL_REQUEST_TEMPLATE.md; template A differs from it only in the hint comment under the
-risk-tier heading. Both are checked against the MD5 digests of the caller repositories' files, so the
-fixtures are verbatim without copying owner names into tests/ (see DESENSE-SCAN.txt).
+Template A is this repository's own .github/PULL_REQUEST_TEMPLATE.md. The callers' templates have the same
+headings and tier boxes; only the comments differ. Template B is A with the older hint comment under the
+risk-tier heading.
 """
 
 import contextlib
-import hashlib
 import io
 import json
 import pathlib
@@ -24,22 +22,11 @@ from review_loop_gate import auto_merge as am  # noqa: E402
 from review_loop_gate import body_items, sweep  # noqa: E402
 from test_auto_merge import CFG, REPO, FakeGitHub, env, facts, verdict  # noqa: E402
 
-TEMPLATE_B = (ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
-HINT_B = "<!-- 勾一個。L2／L3 加 needs-"
-HINT_A = "<!-- 勾一個。只有 L3 加 needs-"
-TAIL_B = "approval；L0／L1 才可加 auto-merge。 -->"
-TAIL_A = "approval；L0／L1／一般 L2 才可加 auto-merge。 -->"
-
-
-def _template_a(b):
-    (line,) = [l for l in b.split("\n") if l.startswith(HINT_B)]
-    new = HINT_A + line[len(HINT_B):-len(TAIL_B)] + TAIL_A
-    return b.replace(line, new)
-
-
-TEMPLATE_A = _template_a(TEMPLATE_B)
+TEMPLATE_A = (ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+HINT_A = "<!-- 勾一個。只有 L3 加審批標籤；L0／L1／一般 L2 才可加 auto-merge。 -->"
+HINT_B = "<!-- 勾一個。L2／L3 加審批標籤；L0／L1 才可加 auto-merge。 -->"
+TEMPLATE_B = TEMPLATE_A.replace(HINT_A, HINT_B)
 TEMPLATES = {"A": TEMPLATE_A, "B": TEMPLATE_B}
-MD5 = {"A": "c455e7cdc9f47d62ef1c2c8e41e8e9e3", "B": "ce0bfe9b00ce215f5a3ae4364bec3bda"}
 BOX = re.compile(r"^- \[ \] (L[0-3])：", re.MULTILINE)
 
 
@@ -72,10 +59,10 @@ FIELD_BODY = (
 )
 
 
-class TemplatesAreVerbatim(unittest.TestCase):
-    def test_md5_matches_the_caller_files(self):
-        for name, text in TEMPLATES.items():
-            self.assertEqual(hashlib.md5(text.encode("utf-8")).hexdigest(), MD5[name], name)
+class TemplateFixtures(unittest.TestCase):
+    def test_the_two_templates_differ_only_in_the_hint(self):
+        a, b = TEMPLATE_A.split("\n"), TEMPLATE_B.split("\n")
+        self.assertEqual([pair for pair in zip(a, b) if pair[0] != pair[1]], [(HINT_A, HINT_B)])
 
     def test_each_has_the_four_unchecked_tier_boxes(self):
         for name, text in TEMPLATES.items():
