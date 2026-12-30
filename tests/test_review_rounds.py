@@ -1,5 +1,5 @@
 """Review rounds: every commit Codex marked completed counts, also when a later edit of its summary
-comment erased it (AuronChoo/agents#363), and an unreadable or partial edit history never merges."""
+comment erased it, and an unreadable or partial edit history never merges."""
 
 import contextlib
 import io
