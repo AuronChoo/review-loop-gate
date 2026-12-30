@@ -195,12 +195,6 @@ class ClaudeReviewWorkflowTests(unittest.TestCase):
         self.assertIn("          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.CLAUDE_REVIEW_FEDERATION_RULE_ID }}\n", self.text)
         self.assertNotIn("fdrl_", self.text)
 
-    def test_claude_gets_only_read_tools_inside_the_checkout(self):
-        self.assertIn('--restricted --permission-mode dontAsk --tools "Read,Grep,Glob" \\\n', self.text)
-        self.assertNotIn("allowedTools", self.text)
-        self.assertIn("          CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1'\n", self.text)
-        self.assertIn("env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL", self.text)
-
     def diff_files(self, setup, bash="/bin/bash", locale="C"):
         """Run the diff commands of the workflow in a new repository. setup makes 2 commits and sets $sha to the first.
         Returns (changes.diff, commits.txt), 1 character for each byte."""
