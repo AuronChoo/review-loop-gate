@@ -4,7 +4,7 @@ about: 目標、歸屬 bot、驗收條件
 labels: needs-triage
 ---
 
-<!-- Managed by AuronChoo/agents ops/repo-as-code (issue #158). Edit the source there, not this copy. -->
+<!-- Generated from a configuration outside this repository. Do not edit this copy. -->
 
 ## 目標
 
@@ -12,7 +12,7 @@ labels: needs-triage
 
 ## 歸屬
 
-<!-- 只掛一個 bot:* label（bot:manman / bot:yiyi / bot:duoduo / bot:xingxing / bot:lele）。 -->
+<!-- 只掛一個 bot:* label。 -->
 
 - 負責 bot：`bot:`
 - 風險分級：L0 / L1 / L2 / L3
