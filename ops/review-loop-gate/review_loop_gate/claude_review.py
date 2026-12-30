@@ -63,6 +63,10 @@ class ConfigError(ValueError):
     pass
 
 
+class _RequestFailed(ApiError):
+    """The request itself failed, so there is no payload to judge."""
+
+
 def parse_mode(value):
     mode = (value or "").strip() or CODEX
     if mode not in MODES:
@@ -156,6 +160,13 @@ def _untrusted(facts):
     return False
 
 
+def _why_unknown(step, exc):
+    """The reason category for the log: names and an HTTP status only, never text of a reply."""
+    if isinstance(exc, _RequestFailed):
+        return "%s_no_answer" % step if exc.status is None else "%s_http_%d" % (step, exc.status)
+    return step + "_bad_payload"
+
+
 def gather(api_get, repo, facts):
     """The Claude facts of one PR: {"status", "findings", "p1", "at", "since", "commits", "untrusted"}.
 
@@ -166,27 +177,37 @@ def gather(api_get, repo, facts):
     workflow, also when the PR no longer does. Every attempt of a run is read, so a failed
     re-run does not hide the P1 of the attempt before it. commits: each commit with a result (rounds).
     since: when the newest run for the live head was created. at: when the deciding result was completed.
+    unknown_why: only with status unknown, the reason category (_why_unknown, or pr_facts).
     """
+
+    def read(path):
+        try:
+            return api_get(path)
+        except ApiError as exc:
+            raise _RequestFailed(str(exc), status=exc.status) from None
+
     pr, head, branch, created = facts.get("pr"), facts.get("head_sha"), facts.get("head_ref"), facts.get("created_at")
     if not (isinstance(head, str) and FULL_SHA_RE.match(head.lower()) and isinstance(branch, str) and branch):
-        return _facts(UNKNOWN)
+        return _facts(UNKNOWN, unknown_why="pr_facts")
     if not isinstance(pr, int) or not isinstance(created, int) or not isinstance(facts.get("files"), list):
-        return _facts(UNKNOWN)
+        return _facts(UNKNOWN, unknown_why="pr_facts")
     head = head.lower()
+    step = "runs"
     try:
-        runs = _pr_runs(api_get, repo, pr, branch, created)
+        runs = _pr_runs(read, repo, pr, branch, created)
+        step = "jobs"
         results = []
         for run in runs:
             if run["skipped"]:  # draft, fork or bot PR at that time: the job never ran
                 continue
-            for job in paged(api_get, "/repos/%s/actions/runs/%d/jobs?filter=all" % (repo, run["id"]), key="jobs"):
+            for job in paged(read, "/repos/%s/actions/runs/%d/jobs?filter=all" % (repo, run["id"]), key="jobs"):
                 if not isinstance(job, dict):
                     raise ApiError("unexpected job payload")
                 got = _job_verdict(job)
                 if got is not None:
                     results.append((got[1], run["id"], run["sha"], got[0]))
-    except (ApiError, AttributeError, TypeError):
-        return _facts(UNKNOWN)
+    except (ApiError, AttributeError, TypeError) as exc:
+        return _facts(UNKNOWN, unknown_why=_why_unknown(step, exc))
     results.sort()
     on_head = [r for r in results if r[2] == head]
     untrusted = _untrusted(facts)
@@ -228,6 +249,12 @@ def attach(api_get, repo, facts, mode):
 def claude_facts(facts):
     got = facts.get("claude")
     return got if isinstance(got, dict) else _facts(UNKNOWN)
+
+
+def unknown_why(facts):
+    """The reason category when the Claude review was read for this PR and is unknown, else None."""
+    got = facts.get("claude")
+    return got.get("unknown_why") if isinstance(got, dict) and got["status"] == UNKNOWN else None
 
 
 def missing_reason(claude):

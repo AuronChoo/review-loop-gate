@@ -213,7 +213,7 @@ def cmd_sweep_plan(args, env, http, clock):
     own = _csv(env.get("REVIEW_LOOP_OWN_WORKFLOWS"))
     gh = GitHub(env, http)
     numbers, dropped = open_prs(gh.get, repo, rotation=_run_rotation(env, now))
-    items, rows, errors = [], [], 0
+    items, rows, errors, claude_unknown = [], [], 0, []
     bots = {"open": 0, "behind": 0, "unresponsive": 0, "stale_30d": 0}
     fix_round = cfg.t["max_fix_round_lines"] > 0 or cfg.t["max_new_files_per_round"] > 0
     for pr in numbers:
@@ -237,6 +237,9 @@ def cmd_sweep_plan(args, env, http, clock):
             bots["unresponsive"] += flags["rebase_unanswered"]
             bots["stale_30d"] += flags["stale_30d"]
         head = (facts.get("head_sha") or "")[:12]
+        why = claude_review.unknown_why(facts)
+        if why is not None:  # it can hold back a reminder of this PR, so the log must say it
+            claude_unknown.append((pr, head, why))
         # The replay must give the event id of the gate, and that has the CI state in it. A Dependabot PR
         # stays with the rules of mode codex.
         gate_facts = dict(facts, ci=facts.get("gate_ci", facts.get("ci")))
@@ -267,15 +270,23 @@ def cmd_sweep_plan(args, env, http, clock):
         "read_errors": errors,
         "dependabot": bots,
     }
+    if claude_unknown:  # the output of a normal run stays as it is
+        out["claude_unknown"] = len(claude_unknown)
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(out, fh, sort_keys=True)
     _append(env.get("GITHUB_OUTPUT"), "count=%d\n" % len(capped))
     counts = "dependabot: open=%(open)d behind=%(behind)d unresponsive=%(unresponsive)d stale_30d=%(stale_30d)d" % bots
     lines = ["| PR | head | sweep | why |", "|---|---|---|---|"]
     lines += ["| #%s | `%s` | `%s` | `%s` |" % row for row in rows]
-    _append(env.get("GITHUB_STEP_SUMMARY"), "\n".join(lines) + "\n\n" + counts + "\n")
+    unread = ["pr=%s head=%s claude=unknown why=%s" % row for row in claude_unknown]
+    if unread:
+        unread.append("claude_unknown=%d" % len(claude_unknown))
+    notes = "".join("- `%s`\n" % line for line in unread)
+    _append(env.get("GITHUB_STEP_SUMMARY"), "\n".join(lines) + "\n\n" + (notes + "\n" if notes else "") + counts + "\n")
     for row in rows:
         print("review-loop-sweep: pr=%s head=%s plan=%s why=%s" % row)
+    for line in unread:
+        print("review-loop-sweep: " + line)
     print(counts)
     print(
         "review-loop-sweep: planned=%d deferred=%d dropped_prs=%d read_errors=%d"
