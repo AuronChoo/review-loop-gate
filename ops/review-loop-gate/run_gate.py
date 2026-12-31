@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from review_loop_gate import auto_merge, claude_review, dependabot_merge, linked_issues, model
 from review_loop_gate.decide import decide, decide_pr_event, triage_event
 from review_loop_gate.deliver import DeliveryError, deliver
-from review_loop_gate.github_facts import ApiError, gather_facts, paged, pr_facts
+from review_loop_gate.github_facts import ApiError, error_name, error_status, gather_facts, paged, pr_facts
 from review_loop_gate.marker import FULL_SHA_RE
 from review_loop_gate.payload import build_payload
 from review_loop_gate.signature import unwrap, verify
@@ -69,13 +69,13 @@ class GitHub:
         try:
             status, raw = self.http(method, self.base + path, headers, body)
         except Exception as exc:
-            raise ApiError("%s -> %s" % (where, type(exc).__name__)) from None
+            raise ApiError("%s -> %s" % (where, type(exc).__name__), cause=error_name(exc)) from None
         if not 200 <= status < 300:
             raise ApiError("%s -> HTTP %s" % (where, status), status=status)
         try:
             return json.loads(raw.decode("utf-8")) if raw else {}
-        except ValueError:
-            raise ApiError("%s -> invalid JSON" % where) from None
+        except ValueError as exc:
+            raise ApiError("%s -> invalid JSON" % where, cause=error_name(exc)) from None
 
     def get(self, path):
         return self._call("GET", path)
@@ -762,11 +762,12 @@ def _close_linked_issues(gh, repo, merged_now, dry_run, summary_path):
 
     Never raises and never changes the exit code: a merge that succeeded stays a success and is not
     tried again. Every failure is one log line, a ::warning:: annotation and a warning block in the
-    step summary. A dry run only lists would_close."""
+    step summary. Only a failure of a step that runs on a merged PR says that the merge stands: a failed
+    read says nothing about a merge. A dry run only lists would_close."""
     try:
         out = linked_issues.close_linked_issues(gh, repo, merged_now, dry_run=dry_run)
     except Exception as exc:  # no message, it may echo request data
-        out = {"rows": [("-", "-", "failed:%s" % type(exc).__name__)], "counts": {"failed": 1}}
+        out = {"rows": [("-", "-", "failed:%s" % error_name(exc))], "counts": {"failed": 1}, "read_failures": 0, "stopped": 1}
     rows, counts = out["rows"], out["counts"]
     for pr, issue, result in rows:
         print("%s: pr=%s issue=%s %s" % (ISSUE_CLOSE_PREFIX, pr, issue, result))
@@ -777,11 +778,23 @@ def _close_linked_issues(gh, repo, merged_now, dry_run, summary_path):
         lines += ["", "#### Linked issues", "", "| merged PR | issue | result |", "|---|---|---|"]
         lines += ["| #%s | #%s | `%s` |" % row for row in rows]
     failed = counts.get("failed", 0)
-    if failed:
-        text = (
-            "%d linked-issue step(s) failed after the merge; see the rows above. The merge itself succeeded and is"
-            " not retried; the next run tries the issue again. A 403 means the job lacks issues: write." % failed
+    reads, stopped = out["read_failures"], out.get("stopped", 0)
+    after_merge = failed - reads - stopped
+    not_a_merge_result = " This is not a merge result: the merged= count in the log says what this run merged."
+    texts = []
+    if reads:
+        texts.append(
+            "%d read(s) of merged PRs and their linked issues failed; see the rows above.%s The next run reads the"
+            " recently merged PRs again." % (reads, not_a_merge_result)
         )
+    if stopped:
+        texts.append("The linked-issue step stopped on an unexpected error; see the rows above.%s" % not_a_merge_result)
+    if after_merge:
+        texts.append(
+            "%d linked-issue step(s) failed after the merge; see the rows above. The merge itself succeeded and is"
+            " not retried; the next run tries the issue again. A 403 means the job lacks issues: write." % after_merge
+        )
+    for text in texts:
         print("::warning title=%s::%s" % (ISSUE_CLOSE_PREFIX, text))
         lines += ["", "> [!WARNING]", "> " + text]
     if lines:
@@ -835,8 +848,9 @@ def cmd_auto_merge(args, env, http, clock=time.time):
             facts = gather_pr(gh.get, repo, pr, own_workflows=own, api_post=gh.post, review=review)
             _ensure_files(gh, facts, repo, pr)
             claude_review.attach(gh.get, repo, facts, cfg.review_mode)
-        except Exception:  # one PR must not stop the others; class names and messages stay out of the log
+        except Exception as exc:  # one PR must not stop the others; no message, it may echo request data
             errors += 1
+            print("%s: pr=%s read_failed status=%s error=%s" % (AUTO_MERGE_PREFIX, pr, error_status(exc), error_name(exc)))
             rows.append((pr, "-", "-", "-", "-", "-", "read_failed"))
             continue
         if facts.get("pr_state") != "open":

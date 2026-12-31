@@ -370,7 +370,7 @@ Claude 的结果从哪里读：
 
 复制 `examples/auto-merge-caller.yml` 到调用方 repo 的 `.github/workflows/auto-merge.yml`，按完整 SHA 钉住 `uses:` 与 `gate_ref`，填 `<CI_WORKFLOW_NAME>`、`l3_paths`、`approval_label`，以及可选的 `l0_paths`／`l1_paths`／`l2_paths`（不用就填 `""`）。workflow 名保持 `Auto Merge`（在 `own_workflows` 默认值里）。触发：PR 事件（含 `edited`、`labeled`、`unlabeled`，正文或标签变化立即重算）、Codex 留言、CI 完成、每小时的 `schedule`（`pr_number` 为空时每次处理一个 50 个 open PR 的窗口。窗口号是 `(当前 Unix 秒 // 3600) % 窗口数`，与 sweep 的运行序号规则不同：本 workflow 的运行序号也随 PR 事件增加，不能用来轮替。所以 open PR 超过 50 个的 repo 必须每小时运行，否则有的窗口永远轮不到）、手动 `workflow_dispatch`（`dry_run` 只评估，不写标签不合并）。`merge: false` 只贴标不合并，适合先观察。同时把 sweep 的 `approval_tiers` 改成 `L3`（L2 不再等人），并给 sweep 填同样的 `l3_paths`。
 
-权限：`actions: read`、`checks: read`、`contents: write`、`issues: write`（建标签、发摘要、关闭关联 issue）、`pull-requests: write`、`statuses: read`；不需要任何 secret。branch protection 的必需审阅或检查仍然有效（GitHub 拒绝时记 `merge_failed:<状态码>`）；`github.token` 可以合并改了 workflow 文件的 PR（2026-12-21 在一个私有调用方实测），这类 PR 不会因为 token 权限而被挡；L3 默认仍贴审批标签、不自动合并。fork PR 上的 `pull_request` 运行只有只读 token，贴标会记警告；定时运行会补上。每行输出：`review-loop-auto-merge: pr=N head=<12 位> tier=Lx labels=+<加> -<摘> rounds=<轮数|unknown> cap=<上限> result=merged|skip:<原因>|merge_failed:<状态码>|dry_run_would_merge|label_only_would_merge|read_failed`（`rounds=unknown`：Codex 的审查历史没有读全；读不到 PR 时 `tier`、`labels`、`rounds`、`cap` 都是 `-`）。
+权限：`actions: read`、`checks: read`、`contents: write`、`issues: write`（建标签、发摘要、关闭关联 issue）、`pull-requests: write`、`statuses: read`；不需要任何 secret。branch protection 的必需审阅或检查仍然有效（GitHub 拒绝时记 `merge_failed:<状态码>`）；`github.token` 可以合并改了 workflow 文件的 PR（2026-12-21 在一个私有调用方实测），这类 PR 不会因为 token 权限而被挡；L3 默认仍贴审批标签、不自动合并。fork PR 上的 `pull_request` 运行只有只读 token，贴标会记警告；定时运行会补上。每行输出：`review-loop-auto-merge: pr=N head=<12 位> tier=Lx labels=+<加> -<摘> rounds=<轮数|unknown> cap=<上限> result=merged|skip:<原因>|merge_failed:<状态码>|dry_run_would_merge|label_only_would_merge|read_failed`（`rounds=unknown`：Codex 的审查历史没有读全；读不到 PR 时 `tier`、`labels`、`rounds`、`cap` 都是 `-`，另有一行 `pr=N read_failed status=<状态码|none> error=<类名>`）。
 
 ### 实测（验收）
 
@@ -398,12 +398,12 @@ Claude 的结果从哪里读：
 - 只关**同一 repo** 的 issue。跨 repo 关联的 issue（`owner/repo#N`）不动，只计入 `cross_repo`；`github.token` 本来也没有别的 repo 的权限。
 - 只关 **open** 的 issue。已关闭的不动、不留言，所以重跑不会重复留言（幂等）。
 - **合并之后被人重新打开的 issue 不再关**（`kept_open:reopened_after_merge`）：比较 issue 最后一次 reopen 的时间与 PR 的合并时间。否则 sweep 会把人故意重开的 issue 每小时关一次。
-- 先关闭（`PATCH /repos/{repo}/issues/{n}`，`state_reason: completed`），再留言。留言第一行是 `<!-- review-loop-issue-closed -->`，写明 PR 号与合并 commit 的完整 SHA。关闭成功而留言失败时 issue 保持关闭、不补留言（`closed:comment_failed:<状态码>`）。
+- 先关闭（`PATCH /repos/{repo}/issues/{n}`，`state_reason: completed`），再留言。留言第一行是 `<!-- review-loop-issue-closed -->`，写明 PR 号与合并 commit 的完整 SHA。关闭成功而留言失败时 issue 保持关闭、不补留言（`closed:comment_failed:<状态码> error=<类名>`）。
 - 每个 PR 读前 100 个关联 issue（GraphQL 一页）；每次运行最多关 20 个，其余记 `deferred`，下次运行再关。关联超过 100 个的 PR，超出的部分不会被读到，记 `pr=N issue=- unread:<数量>` 并计入警告，需要人工处理。
-- **失败不影响合并**：这一步在所有合并做完之后才运行，任何失败都不改变 PR 的 `result=merged`，不重试合并，也不改变 exit code。失败时每个 issue 打印一行，另有一条 `::warning::` 注解，job summary 里有一个 `[!WARNING]` 块；计入汇总行的 `issue_close_warnings`。没关成的 issue 在下一次运行由 sweep 再试。
-- 权限不足（`403`）：记 `failed:403`，本次运行不再尝试其他 issue（记 `deferred`），警告里提示需要 `issues: write`。
+- **失败不影响合并**：这一步在所有合并做完之后才运行，任何失败都不改变 PR 的 `result=merged`，不重试合并，也不改变 exit code。失败时每个 issue 打印一行，另有 `::warning::` 注解，job summary 里有内容相同的 `[!WARNING]` 块；读取失败、意外中断、合并后的步骤失败各用一条，只有最后一种写「合并已成功」（读取失败不能说明有没有合并）；计入汇总行的 `issue_close_warnings`。没关成的 issue 在下一次运行由 sweep 再试。
+- 权限不足（`403`）：记 `failed:403 error=<类名>`，本次运行不再尝试其他 issue（记 `deferred`），警告里提示需要 `issues: write`。
 - `dry_run: true` 只列出 `would_close`，不关闭也不留言。`merge: false`（只贴标）时仍然关闭别人合并的 PR 所关联的 issue；不要这一步就设 `close_linked_issues: false`。
-- 输出：每个处理过的 issue 一行 `review-loop-issue-close: pr=N issue=M closed|would_close|closed:comment_failed:<状态码>|failed:<状态码>|kept_open:reopened_after_merge|unread:<数量>`，读取失败是 `pr=N issue=- read_failed:<状态码>`；最后一行是计数 `prs= closed= already_closed= cross_repo= kept_open= failed= deferred= dry_run=`。已关闭与跨 repo 的 issue 只计数。
+- 输出：每个处理过的 issue 一行 `review-loop-issue-close: pr=N issue=M closed|would_close|closed:comment_failed:<状态码> error=<类名>|failed:<状态码> error=<类名>|kept_open:reopened_after_merge|unread:<数量>`，读取失败是 `pr=N issue=- read_failed:<状态码> error=<类名>`（没有 HTTP 状态码时是 `none`；类名是例外的类别名称，例如 `URLError/TimeoutError`，不含错误文字）；最后一行是计数 `prs= closed= already_closed= cross_repo= kept_open= failed= deferred= dry_run=`。已关闭与跨 repo 的 issue 只计数。
 
 **权限与升级**：只用到 `review-loop-auto-merge.yml` 的 job 本来就有的 `issues: write`（关闭、留言）与 `issues: read`／`pull-requests: read`（GraphQL 读取）。按 `examples/auto-merge-caller.yml` 接入的调用方升级 pin 时**不用改任何权限或触发**。gate（`review-loop-gate.yml`）、sweep、dependabot-merge 的权限不变，仍是 `issues: read`。自己把 auto-merge 调用方的 `issues` 裁成 `read` 的调用方要补回 `issues: write`，否则只会看到 `failed:403` 警告（合并不受影响）。
 

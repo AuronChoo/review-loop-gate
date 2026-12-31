@@ -19,7 +19,7 @@ after the merge. An issue is closed first and commented second, so a re-run neve
 Nothing here raises: the merge is already done and its result never depends on this module.
 """
 
-from .github_facts import ApiError
+from .github_facts import ApiError, error_name, error_status
 from .marker import FULL_SHA_RE
 
 SWEEP_WINDOW = 50      # merged PRs read by the sweep, most recently updated first
@@ -125,10 +125,9 @@ def _reopened_after(item, merged_at, just_merged=False):
     return max(stamps) > merged_at  # both are UTC ISO 8601 with a Z suffix
 
 
-def _status(exc):
-    if isinstance(exc, ApiError) and isinstance(exc.status, int):
-        return str(exc.status)
-    return "none"  # no message, it may echo request data
+def _why(exc):
+    """<status> error=<class name>: no message, it may echo request data."""
+    return "%s error=%s" % (error_status(exc), error_name(exc))
 
 
 def _repository(gh, query, variables):
@@ -159,15 +158,16 @@ def close_linked_issues(gh, repo, merged_now=None, dry_run=False, sweep=True):
     """Close the open same-repository issues linked by merged PRs. Never raises.
 
     merged_now: {PR number: merge commit SHA or None} for the PRs this run merged.
-    Returns {"rows": [(pr, issue or "-", result)], "counts": {...}}. Results:
-    closed, would_close (dry run), closed:comment_failed:<status>, failed:<status> (the issue stays
-    open), read_failed:<status> (the links of that PR, or the sweep list, could not be read) and
+    Returns {"rows": [(pr, issue or "-", result)], "counts": {...}, "read_failures": n}. Results:
+    closed, would_close (dry run), closed:comment_failed:<why>, failed:<why> (the issue stays
+    open), read_failed:<why> (the links of that PR, or the sweep list, could not be read) and
     kept_open:reopened_after_merge, and unread:<n> for a PR that links n issues beyond the
     ISSUES_PER_PR that are read (a warning; those are never closed here). Issues that are already closed or belong to another repository
-    are only counted. A dry run reads and writes nothing else.
+    are only counted. A dry run reads and writes nothing else. <why> is "<status or none> error=<class name>".
+    counts["failed"] includes the failed reads; read_failures is how many of them there were.
     """
     counts = {"prs": 0, "closed": 0, "already_closed": 0, "cross_repo": 0, "kept_open": 0, "failed": 0, "deferred": 0}
-    rows, handled, state = [], set(), {"denied": False}
+    rows, handled, state, read_failures = [], set(), {"denied": False}, 0
     owner, _, name = repo.partition("/")
 
     def handle(node, default_branch, known_sha, just_merged):
@@ -204,14 +204,14 @@ def close_linked_issues(gh, repo, merged_now=None, dry_run=False, sweep=True):
         except Exception as exc:
             counts["failed"] += 1
             # 403: the token may not write issues. Every other close of this run would fail the same way.
-            state["denied"] = _status(exc) == "403"
-            return "failed:%s" % _status(exc)
+            state["denied"] = error_status(exc) == "403"
+            return "failed:%s" % _why(exc)
         counts["closed"] += 1
         try:
             gh.post("/repos/%s/issues/%d/comments" % (repo, issue), {"body": close_comment(pr, sha)})
         except Exception as exc:
             counts["failed"] += 1
-            return "closed:comment_failed:%s" % _status(exc)
+            return "closed:comment_failed:%s" % _why(exc)
         return "closed"
 
     read_now = set()
@@ -222,7 +222,8 @@ def close_linked_issues(gh, repo, merged_now=None, dry_run=False, sweep=True):
             read_now.add(pr)
         except Exception as exc:
             counts["failed"] += 1
-            rows.append((pr, "-", "read_failed:%s" % _status(exc)))
+            read_failures += 1
+            rows.append((pr, "-", "read_failed:%s" % _why(exc)))
     if sweep:
         try:
             node = _repository(gh, RECENT_QUERY, {"owner": owner, "name": name, "first": SWEEP_WINDOW})
@@ -235,5 +236,6 @@ def close_linked_issues(gh, repo, merged_now=None, dry_run=False, sweep=True):
                 handle(item, _default_branch(node), (merged_now or {}).get(number), False)
         except Exception as exc:
             counts["failed"] += 1
-            rows.append(("-", "-", "read_failed:%s" % _status(exc)))
-    return {"rows": rows, "counts": counts}
+            read_failures += 1
+            rows.append(("-", "-", "read_failed:%s" % _why(exc)))
+    return {"rows": rows, "counts": counts, "read_failures": read_failures}

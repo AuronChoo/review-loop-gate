@@ -828,6 +828,7 @@ class EndToEnd(unittest.TestCase):
         self.gh.fail[("GET", "/repos/%s/pulls/1/files" % REPO)] = 502
         self.assertEqual(self.run_it(), 1)
         self.assertEqual(self.result(1), "read_failed")
+        self.assertIn("review-loop-auto-merge: pr=1 read_failed status=502 error=ApiError\n", self.out)
         self.assertEqual(self.result(2), "merged")
 
     def test_single_pr_and_custom_labels(self):
