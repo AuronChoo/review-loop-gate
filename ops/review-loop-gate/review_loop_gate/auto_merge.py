@@ -321,7 +321,8 @@ def evaluate(facts, cfg, now=None):
             codex_why = "codex_review_stale_head"
         elif marker.get("status") != "completed":
             codex_why = "codex_review_in_progress"
-    reasons.extend(claude_review.review_reasons(f, mode, codex_why, now, cfg.either_wait_minutes))
+    codex_failed = review_failed(marker) and codex_why != "codex_review_stale_head"
+    reasons.extend(claude_review.review_reasons(f, mode, codex_why, now, cfg.either_wait_minutes, codex_failed))
     reviewed, rounds_complete = claude_review.rounds(f, mode)
     rounds, cap = _rounds(reviewed), ROUND_CAPS[pr_tier]
     if rounds > cap:

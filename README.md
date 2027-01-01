@@ -314,7 +314,8 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 | 两方审完，都没有 P1 | 合并 | 合并 | 合并 | 合并 |
 | Codex 审完，Claude 还在跑 | 等 CI（见下） | 等 Claude（`claude_review_in_progress`） | 等 | 等 |
 | Codex 审完，Claude 失败或没有运行 | 合并 | 合并 | 挡（`claude_review_failed`／`no_claude_review`） | 挡 |
-| Claude 审完，Codex 没审完、失败或没有回应 | 挡 | 先等 `either_wait_minutes`（`codex_review_wait`），之后合并 | 挡 | 合并 |
+| Claude 审完，Codex 没审完或没有回应 | 挡 | 先等 `either_wait_minutes`（`codex_review_wait`），之后合并 | 挡 | 合并 |
+| Claude 审完，Codex 的标记针对当前 head 且 `status` 是 `failed` | 挡 | 合并，不等 | 挡 | 合并 |
 | 两方都没审完 | 挡 | 挡 | 挡 | 挡 |
 | Codex 有未解决的 P1 | 挡 | 挡 | 挡 | 不看 |
 | Claude 有 P1 | 不看 | 挡（`claude_unresolved_p1`） | 挡 | 挡 |
@@ -328,6 +329,7 @@ Claude 的 check 只能挡住合并，不能代替 CI：在 `either`／`both`／
 
 - Claude 有运行记录，所以 gate 知道它是否还在跑，会一直等到它结束。
 - Codex 没有运行记录。gate 分不出「还没开始」与「停机」，只能等一段固定时间：`either_wait_minutes`（0–1440，默认 60）。
+- 例外：Codex 的标记针对当前 head 且 `status` 是 `failed` 时，Codex 已经结束而没有审，所以不等。没有标记、标记针对别的 commit、或是其他 `status` 时照旧等。未解决的 Codex P1 与 Claude 的条件不变。之后若有人要求 Codex 重审，gate 在标记改变之前不会等它。
 - 计时从以下最晚的时间开始：head 推上来、PR 创建、这个 head 最新一次 Claude 运行创建。任何一个时间不知道，就一直等。
 - 等待期间 Codex 审完了，gate 立即按它的结果决定，不必等满。
 - 等满之后没有新事件。下一次定时运行才合并，所以每小时运行的调用方最多再等约 1 小时。

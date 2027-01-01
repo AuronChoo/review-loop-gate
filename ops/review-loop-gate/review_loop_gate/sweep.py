@@ -510,7 +510,7 @@ def _claude_findings_hold(claude, cfg):
 def _mode_candidates(f, now, cfg):
     """_review_candidates for the caller's review_mode. Mode codex (the default) changes nothing.
 
-    Where the Claude review alone may land the PR (mode claude, or either after the wait for Codex), it takes
+    Where the Claude review alone may land the PR (mode claude, or either after the wait for Codex or its failure), it takes
     the place of the Codex marker, so the CI, conflict and landing reminders keep working without Codex.
     While the auto-merge job holds the PR for the Claude review, nothing asks the owner to land it.
     """
@@ -529,7 +529,9 @@ def _mode_candidates(f, now, cfg):
     # Like the auto-merge job: only a completed marker on the head counts for Codex, not a review receipt alone.
     _marker, on_head, status, _in_progress, _done = _head_review(f)
     codex_done = on_head and status == "completed"
-    alone = mode == claude_review.EITHER and why is None and not codex_done and claude_review.waited(f, now, cfg.either_wait_minutes)
+    no_wait = on_head and review_failed(f.get("marker"))  # Codex ended on this head without a review
+    alone = mode == claude_review.EITHER and why is None and not codex_done and (
+        no_wait or claude_review.waited(f, now, cfg.either_wait_minutes))
     if only_claude or alone:
         done = {"commit_sha": f["head_sha"], "status": "completed", "has_unresolved_findings": False}
         if alone and review_failed(f.get("marker")):
