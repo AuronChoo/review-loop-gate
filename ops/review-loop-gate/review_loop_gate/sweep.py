@@ -535,10 +535,9 @@ def _mode_candidates(f, now, cfg):
     if only_claude or alone:
         done = {"commit_sha": f["head_sha"], "status": "completed", "has_unresolved_findings": False}
         if alone and review_failed(f.get("marker")):
-            # Like the auto-merge job with block_on any: the open Codex threads decide, and an unread count
-            # (None) is an unknown conclusion, so nothing asks the owner to land the PR.
-            count = f.get("codex_open")
-            done["has_unresolved_findings"] = None if count is None else count > 0
+            # Like the auto-merge job with block_on any (the sweep has no block_on): the open Codex threads
+            # decide. An unread count holds the PR there too, so remind the owner instead of staying silent.
+            done["has_unresolved_findings"] = f.get("codex_open") != 0
         g.update(marker=done if why is None else None, marker_updated_at=claude["at"], reviewed_now=[])
     # While a review of the live head is still missing, that review is part of this head's round. So the other
     # side's review of the head must not use up the cap (round_cap_new_head) and stop the request for it.

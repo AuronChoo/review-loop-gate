@@ -346,7 +346,7 @@ Claude 的结果从哪里读：
 - 轮数上限：`either`／`both` 计两方审过的不同 commit；`claude` 只计 Claude 审过的。
 - P1 以外的发现是否挡住合并，由两个输入分开决定（见下表）。`block_on: any` 时，`either` 只凭 Claude 合并的 PR，Codex 标记若写明有未解决发现，或多于一条，仍然挡。例外是下一条。
 - Codex 标记的 `status` 是 `failed`（例如用量已满，没有执行审查）时，`either` 加 `block_on: any` 不采信它的 `has_unresolved_findings`，不论值是什么，也不论标记针对哪个 commit。改数 PR 上由 Codex 开启、未解决的 review thread，所有轮次、所有等级都算：1 个以上就挡（`unresolved_findings`）；0 个就按 Claude 的结果决定；thread 读不到、读不全，或有 thread 看不出是否已解决、由谁开启，就挡（`codex_findings_unknown`）。其他 `status`、`codex` 与 `both` 模式不变。
-- sweep 在同一情况下也看这个数：有未解决的 thread 时发 `findings_unaddressed`，不发 `ready_unmerged`；读不到时两者都不发。
+- sweep 没有 `block_on`，所以在 `either` 模式、标记为 `failed` 时一律看这个数，调用方的 `block_on` 是 `p1` 时也是。有未解决的 thread 或读不到时，按「有未解决发现」处理：发 `findings_unaddressed`（已到轮数上限时按上限的规则），不发 `ready_unmerged`。
 
 `block_on` 与 `claude_block_on`：
 

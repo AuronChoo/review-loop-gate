@@ -744,7 +744,7 @@ class SweepModes(unittest.TestCase):
         self.assertEqual(self.types(f, "both"), ["codex_request", "codex_unresponsive"])
 
     def test_codex_failed_with_open_or_unread_threads(self):
-        for count, want in ((0, ["ready_unmerged"]), (1, ["findings_unaddressed"]), (None, [])):
+        for count, want in ((0, ["ready_unmerged"]), (1, ["findings_unaddressed"]), (None, ["findings_unaddressed"])):
             f = self.f(codex_done=False, marker=dict(tsw.marker(unresolved=True), status="failed"), codex_open=count)
             self.assertEqual(self.types(f, "either"), want, count)
             self.assertEqual(self.types(f, "both"), ["codex_request", "codex_unresponsive"], count)
