@@ -342,7 +342,7 @@ class FactsParsing(unittest.TestCase):
             thread(False, CODEX_GQL, "![P2 Badge](x)"),
             thread(False, "someone", "![P1 Badge](x)"),
         ])
-        self.assertEqual(sweep_facts.threads_page(page), (1, None))
+        self.assertEqual(sweep_facts.threads_page(page), (1, 2, None))
         self.assertIsNone(sweep_facts.threads_page({"errors": [{"message": "x"}]}))
         self.assertIsNone(sweep_facts.threads_page(dict(page, errors=[{"message": "x"}])))
         self.assertIsNone(sweep_facts.threads_page(gql_page([], info=False)))
@@ -364,20 +364,30 @@ class FactsParsing(unittest.TestCase):
             calls.append(obj["variables"]["after"])
             return pages[obj["variables"]["after"]]
 
-        self.assertEqual(sweep_facts.unresolved_p1_threads(post, "acme", "widgets", 7), 1)
+        self.assertEqual(sweep_facts.unresolved_threads(post, "acme", "widgets", 7), (1, 2))
         self.assertEqual(calls, [None, "c1", "c2"])
+
+    def test_an_unclear_thread_makes_only_the_count_of_every_level_unknown(self):
+        p1 = gql_thread(False, CODEX_GQL, P1_BODY)
+        no_author = {"isResolved": False, "comments": {"nodes": [{"author": None, "body": "x"}]}}
+        for odd in (None, {"comments": {"nodes": []}}, {"isResolved": False, "comments": {"nodes": []}}, no_author):
+            self.assertEqual(sweep_facts.threads_page(gql_page([p1, odd])), (1, None, None), odd)
+            pages = {None: gql_page([odd], "c1"), "c1": gql_page([p1])}
+            got = sweep_facts.unresolved_threads(lambda p, o: pages[o["variables"]["after"]], "acme", "widgets", 7)
+            self.assertEqual(got, (1, None), odd)
+        self.assertEqual(sweep_facts.threads_page(gql_page([dict(no_author, isResolved=True)])), (0, 0, None))
 
     def test_thread_pagination_fails_closed(self):
         endless = lambda path, obj: gql_page([], "again")
-        self.assertIsNone(sweep_facts.unresolved_p1_threads(endless, "acme", "widgets", 7, max_pages=3))
-        self.assertIsNone(sweep_facts.unresolved_p1_threads(lambda p, o: gql_page([], info=False), "acme", "widgets", 7))
+        self.assertEqual(sweep_facts.unresolved_threads(endless, "acme", "widgets", 7, max_pages=3), (None, None))
+        self.assertEqual(sweep_facts.unresolved_threads(lambda p, o: gql_page([], info=False), "acme", "widgets", 7), (None, None))
 
         def boom(path, obj):
             raise sweep_facts.ApiError("x")
 
-        self.assertIsNone(sweep_facts.unresolved_p1_threads(boom, "acme", "widgets", 7))
+        self.assertEqual(sweep_facts.unresolved_threads(boom, "acme", "widgets", 7), (None, None))
         second_bad = {None: gql_page([], "c1"), "c1": {"errors": [{"message": "x"}]}}
-        self.assertIsNone(sweep_facts.unresolved_p1_threads(lambda p, o: second_bad[o["variables"]["after"]], "acme", "widgets", 7))
+        self.assertEqual(sweep_facts.unresolved_threads(lambda p, o: second_bad[o["variables"]["after"]], "acme", "widgets", 7), (None, None))
         # a partial count is never used: the conservative REST fallback counts every Codex inline P1
         rc = [{"user": {"login": CODEX}, "original_commit_id": OLD, "body": P1_BODY}]
         self.assertEqual(sweep_facts.p1_open(rc, [], HEAD, None), 1)

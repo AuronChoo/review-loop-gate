@@ -233,7 +233,7 @@ gate 与 sweep 只发通知；合并是单独的可复用 workflow `review-loop-
 - **没有待决项**（`open_decision_items`）：PR 正文里没有未勾选的任务项（`- [ ]`、`* [ ]`、`1. [ ]`，HTML 注释与代码块里的不算，PR 模板的风险分级选项框也不算，见下文）。要把待决事项挂在 PR 上，就写成未勾选的任务项或贴 hold 标签。
 - （`review_mode` 为默认的 `codex` 时；其他模式见「审查模式」）恰好一条 Codex 状态标记，`completed` 且针对当前 head；Codex 审过的不同 commit 数不超过该等级的轮数上限（`over_round_cap`）。轮数除了 Codex 的 PR review、`Reviewed commit` 回执和总结评论当前的标记，还读总结评论的**编辑历史**（GraphQL `userContentEdits`）：Codex 没有发现时只原地改写总结评论，下一次改写会抹掉上一轮，所以历史里每个标为 `completed` 的 commit 都算一轮。编辑历史读不到、分页不完整，或与评论本身对不上（有编辑记录但不含当前正文；没有编辑记录但评论的 `updated_at` 不等于 `created_at`）时不合并（`review_rounds_unknown`），绝不按不完整的轮数做决定。结果行带 `rounds=`（读不全时为 `unknown`）和 `cap=`。
 - **CI 绿**（`none`、`pending`、`unknown`、`red` 都不算；没有 CI 的 repo 永远不会自动合并）。
-- **未解决的 Codex P1 为 0**（读法与 sweep、dependabot-merge 相同；读不全时按保守口径）。`block_on: any` 时标记里 `has_unresolved_findings` 不是 false 也挡。
+- **未解决的 Codex P1 为 0**（读法与 sweep、dependabot-merge 相同；读不全时按保守口径）。`block_on: any` 时标记里 `has_unresolved_findings` 不是 false 也挡（`either` 模式里标记为 `failed` 时例外，见「审查模式」）。
 - **共用文件已更新 base**：head 落后 base 且 base 自分岔点后改过的文件与本 PR 有交集时不合并（`base_overlap`），先更新 base（rebase 或 merge 皆可）再让闸门重跑；落后但交集未知（compare 读不到，或 base 改了 300 个以上文件）也不合并（`base_overlap_unknown`）。只落后、没有交集照常合并；base 已并入 head（`behind_by` 为 0）视为已更新。读法与 sweep 的 `rebase_required` 相同。
 
 合并调用 `PUT /repos/{repo}/pulls/{n}/merge`，带评估时的 head SHA 与 `merge_method`；head 变了 GitHub 会拒绝。合并成功后在 PR 上发一条以 `<!-- review-loop-auto-merge:v1 -->` 开头的**事后摘要**（等级、head、合并 commit、CI、P1 数、轮数、base 是否落后、命中的路径规则），同样写进 job summary。注意：用 `github.token` 的合并不会触发 `push` workflow，也不会触发 gate 的 `merged` 通知（见上文限制），所以摘要由本 job 自己发。同样，这种合并不会关闭只在 PR 正文里用关键字关联的 issue；本 job 在合并后自己关（见「合并后关闭关联 issue」）。
@@ -342,13 +342,15 @@ Claude 的结果从哪里读：
 - 只有对当前 head 的审查能清除 P1。当前 head 还没有结果时，任何旧 head 报过的 P1 都仍然挡住合并，即使中间某个 head 的审查没有 P1。
 - PR 改了能影响自己审查的文件时，Claude 的「没有 P1」不可信。这些文件是 `.github/workflows/`、`.github/actions/`，以及任何目录里的 `CLAUDE.md`、`CLAUDE.local.md`、`AGENTS.md`、`.claude/`、`.gitattributes`、`.gitmodules`。这时 Claude 的结果不算审完（`claude_review_untrusted`），但 P1 仍然算，之后的「没有 P1」也不能清除它。`either` 要靠 Codex（有过 P1 时要由人合并，或先撤回这些文件的改动）；`both` 与 `claude` 要由人合并。
 - 轮数上限：`either`／`both` 计两方审过的不同 commit；`claude` 只计 Claude 审过的。
-- P1 以外的发现是否挡住合并，由两个输入分开决定（见下表）。`block_on: any` 时，`either` 只凭 Claude 合并的 PR，Codex 标记若写明有未解决发现，或多于一条，仍然挡。
+- P1 以外的发现是否挡住合并，由两个输入分开决定（见下表）。`block_on: any` 时，`either` 只凭 Claude 合并的 PR，Codex 标记若写明有未解决发现，或多于一条，仍然挡。例外是下一条。
+- Codex 标记的 `status` 是 `failed`（例如用量已满，没有执行审查）时，`either` 加 `block_on: any` 不采信它的 `has_unresolved_findings`，不论值是什么，也不论标记针对哪个 commit。改数 PR 上由 Codex 开启、未解决的 review thread，所有轮次、所有等级都算：1 个以上就挡（`unresolved_findings`）；0 个就按 Claude 的结果决定；thread 读不到、读不全，或有 thread 看不出是否已解决、由谁开启，就挡（`codex_findings_unknown`）。其他 `status`、`codex` 与 `both` 模式不变。
+- sweep 在同一情况下也看这个数：有未解决的 thread 时发 `findings_unaddressed`，不发 `ready_unmerged`；读不到时两者都不发。
 
 `block_on` 与 `claude_block_on`：
 
 | 输入 | 管谁的发现 | 值 | 不设时 |
 |---|---|---|---|
-| `block_on`（auto-merge 有，sweep 没有） | Codex | `p1`：只有 P1 挡。`any`：任何未解决发现都挡（`unresolved_findings`） | `p1` |
+| `block_on`（auto-merge 有，sweep 没有） | Codex | `p1`：只有 P1 挡。`any`：任何未解决发现都挡（`unresolved_findings`；`either` 里标记为 `failed` 时数 thread，见上文） | `p1` |
 | `claude_block_on`（auto-merge 与 sweep 都有） | Claude | `p1`：只有 P1 挡。`any`：结果必须是 `no findings`（`claude_unresolved_findings`） | auto-merge：与 `block_on` 相同。sweep：`p1` |
 
 - Claude 的 P1 一律挡，两个值都不能关掉它。

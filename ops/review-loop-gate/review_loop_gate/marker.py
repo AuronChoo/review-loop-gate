@@ -47,6 +47,12 @@ def parse_review_state(body):
     return marker
 
 
+def review_failed(marker):
+    """Codex ended without a review (status failed, for example over its usage limit). The finding flags of
+    such a marker prove nothing: it can say has_unresolved_findings true with no review on the PR."""
+    return isinstance(marker, dict) and marker.get("status") == "failed"
+
+
 def sha_eq(a, b):
     """Prefix match: the shorter SHA must be at least 7 characters and a prefix of the longer."""
     if not isinstance(a, str) or not isinstance(b, str):

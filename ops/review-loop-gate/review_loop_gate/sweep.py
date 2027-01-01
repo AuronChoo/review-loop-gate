@@ -16,7 +16,7 @@ import re
 
 from . import body_items, claude_review, model, risk_paths
 from .dependabot_merge import BLOCK_ON_ANY, BLOCK_ON_P1, is_dependabot
-from .marker import FULL_SHA_RE, sha_eq
+from .marker import FULL_SHA_RE, review_failed, sha_eq
 
 SCHEMA = "review-loop-sweep.v1"
 SOURCE = "github-action-review-loop-sweep"
@@ -532,6 +532,11 @@ def _mode_candidates(f, now, cfg):
     alone = mode == claude_review.EITHER and why is None and not codex_done and claude_review.waited(f, now, cfg.either_wait_minutes)
     if only_claude or alone:
         done = {"commit_sha": f["head_sha"], "status": "completed", "has_unresolved_findings": False}
+        if alone and review_failed(f.get("marker")):
+            # Like the auto-merge job with block_on any: the open Codex threads decide, and an unread count
+            # (None) is an unknown conclusion, so nothing asks the owner to land the PR.
+            count = f.get("codex_open")
+            done["has_unresolved_findings"] = None if count is None else count > 0
         g.update(marker=done if why is None else None, marker_updated_at=claude["at"], reviewed_now=[])
     # While a review of the live head is still missing, that review is part of this head's round. So the other
     # side's review of the head must not use up the cap (round_cap_new_head) and stop the request for it.

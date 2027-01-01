@@ -62,6 +62,7 @@ def facts(**kw):
         "reviewed_complete": True,
         "ci": model.CI_GREEN,
         "p1_open": 0,
+        "codex_open": 0,
         "labels": [],
         "body": "Refactor the cart module.",
         "files": ["src/cart.py", "tests/test_cart.py"],
@@ -378,6 +379,7 @@ class FakeGitHub(object):
         self.put_code = 200
         self.refs, self.ref_deletes, self.update_refs_error = {}, [], None
         self.closed, self.protected, self.edits = [], set(), {}
+        self.threads = []  # the review threads of every PR; None: an unusable reply
         self.routes["/repos/%s" % REPO] = {"node_id": "R_repo", "full_name": REPO}
 
     def add_pr(self, n, files, previous=None, compare=None, **kw):
@@ -455,8 +457,8 @@ class FakeGitHub(object):
                 reply = reply["pages"][data["variables"]["after"]]
             return 200, json.dumps(reply).encode("utf-8")
         if method == "POST" and path == "/graphql":
-            page = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}
-            return 200, json.dumps(page).encode("utf-8")
+            page = {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": self.threads, "pageInfo": {"hasNextPage": False, "endCursor": None}}}}}}
+            return 200, b"{}" if self.threads is None else json.dumps(page).encode("utf-8")
         m = re.match(r"\A/repos/%s/labels/(.+)\Z" % re.escape(REPO), base)
         if method == "GET" and m:
             name = urllib.parse.unquote(m.group(1))
