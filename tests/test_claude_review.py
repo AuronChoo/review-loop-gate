@@ -738,6 +738,16 @@ class SweepModes(unittest.TestCase):
                            ("either", ["ready_unmerged"]), ("claude", ["ready_unmerged"])):
             self.assertEqual(self.types(f, mode), want, mode)
 
+    def test_codex_failed_says_what_is_known_and_a_claude_p1_goes_first(self):
+        c, m = tsw.cfg(review_mode="either"), dict(tsw.marker(unresolved=True), status="failed")
+        for count, words in ((None, "could not be read"), (2, "2 of its review threads")):
+            f = self.f(codex_done=False, marker=m, codex_open=count)
+            self.assertIn(words, tsw.planned(f, c)["summary"])
+            f["claude"] = claude(findings=cr.P1, at=NOW - 5 * H, since=NOW - 6 * H, commits=[tsw.HEAD])
+            self.assertEqual(tsw.types(f, c), ["claude_p1_open"], count)
+        done = self.f(marker=tsw.marker(unresolved=True), codex_open=1)
+        self.assertIn(sweep.SUMMARY["findings_unaddressed"], tsw.planned(done, c)["summary"])
+
     def test_codex_absent_without_the_split_review_list(self):
         f = self.f(codex_done=False)
         del f["reviewed_now"]

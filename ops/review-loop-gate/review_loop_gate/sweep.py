@@ -537,7 +537,8 @@ def _mode_candidates(f, now, cfg):
         if alone and review_failed(f.get("marker")):
             # Like the auto-merge job with block_on any (the sweep has no block_on): the open Codex threads
             # decide. An unread count holds the PR there too, so remind the owner instead of staying silent.
-            done["has_unresolved_findings"] = f.get("codex_open") != 0
+            # A P1 of the Claude review is more urgent and has its own reminder.
+            done["has_unresolved_findings"] = f.get("codex_open") != 0 and claude["p1"] is not True
         g.update(marker=done if why is None else None, marker_updated_at=claude["at"], reviewed_now=[])
     # While a review of the live head is still missing, that review is part of this head's round. So the other
     # side's review of the head must not use up the cap (round_cap_new_head) and stop the request for it.
@@ -741,6 +742,12 @@ def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None, breaker
     claude = f.get("claude") if cfg.review_mode != claude_review.CODEX else None
     if kind == "ready_unmerged" and claude:
         text = _who_reviewed(f, claude, cfg.review_mode) + ", CI green or absent; merge it or say why not"
+    if kind == "findings_unaddressed" and cfg.review_mode == claude_review.EITHER and review_failed(f.get("marker")):
+        count = f.get("codex_open")
+        if count is None:
+            text = "the Codex review failed and its review threads could not be read; check them on the PR"
+        elif count > 0:
+            text = "the Codex review failed and %d of its review threads (any round) are unresolved; fix and resolve each" % count
     if kind == "round_cap_p1" and claude and claude["p1"] is True:
         text += " (a P1 of the Claude review)"
     if kind == "round_cap_reached" and claude and _claude_findings_hold(claude, cfg):
