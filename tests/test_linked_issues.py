@@ -9,6 +9,7 @@ import re
 import sys
 import tempfile
 import unittest
+import urllib.error
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "ops" / "review-loop-gate"))
@@ -386,14 +387,22 @@ class EndToEnd(unittest.TestCase):
 
     # ---- failures after a merge that succeeded
 
-    def assert_merge_stands(self, warnings):
+    CLAIM = "The merge itself succeeded and is not retried"
+    NO_CLAIM = "This is not a merge result"
+
+    def annotations(self):
+        return [l for l in self.out.splitlines() if l.startswith("::")]
+
+    def assert_merge_stands(self, warnings, claim=True):
         self.assertEqual(self.merge_result(1), "merged")
         self.assertEqual(len(self.gh.puts), 1)  # never merged again
         self.assertIn("merged=1 ", self.out)
         self.assertIn("issue_close_warnings=%d" % warnings, self.out)
         self.assertIn("::warning title=review-loop-issue-close::", self.out)
         self.assertIn("> [!WARNING]", self.summary_text())
-        self.assertIn("The merge itself succeeded and is not retried", self.summary_text())
+        for text in ("\n".join(self.annotations()), self.summary_text()):
+            self.assertEqual(self.CLAIM in text, claim)
+            self.assertEqual(self.NO_CLAIM in text, not claim)
 
     def gate_merge_with_issue(self, *more):
         self.gh.add_pr(1, ["src/a.py"])
@@ -410,7 +419,7 @@ class EndToEnd(unittest.TestCase):
         self.gh.close_code = 500
         self.assertEqual(self.run_it(), 0)
         self.assert_merge_stands(1)
-        self.assertIn("pr=1 issue=7 failed:500", self.out)
+        self.assertIn("pr=1 issue=7 failed:500 error=ApiError", self.out)
         self.assertEqual(self.gh.issue_comments(), [])  # no comment on an issue that stayed open
         self.assertEqual(self.gh.issues[7], "OPEN")
         # the next run finds the PR in the sweep and finishes the job
@@ -448,7 +457,7 @@ class EndToEnd(unittest.TestCase):
         self.gate_merge_with_issue()
         self.gh.closing_reply = (502, b"")
         self.assertEqual(self.run_it(), 0)
-        self.assert_merge_stands(2)  # the read for PR 1 and the sweep read
+        self.assert_merge_stands(2, claim=False)  # the read for PR 1 and the sweep read
         self.assertIn("pr=1 issue=- read_failed:502", self.out)
         self.assertIn("pr=- issue=- read_failed:502", self.out)
         self.assertEqual(self.gh.patches, [])
@@ -476,7 +485,7 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(self.run_it(), 0)
         finally:
             li.close_linked_issues = original
-        self.assert_merge_stands(1)
+        self.assert_merge_stands(1, claim=False)
         self.assertIn("failed:RuntimeError", self.out)
         self.assertNotIn(TOKEN, self.out + self.summary_text())
 
@@ -487,6 +496,83 @@ class EndToEnd(unittest.TestCase):
         self.gh.link(1, [issue_node(7)], recent=False)
         self.assertEqual(self.run_it(), 1)
         self.assertEqual(self.gh.issues[7], "CLOSED")
+
+    # ---- failures with no HTTP status: what the log and the annotation say
+
+    SECRET_TEXT = "https://api.github.com/x?access=query-secret Authorization: Bearer %s {\"body\": \"private\"}" % TOKEN
+
+    def assert_nothing_leaks(self):
+        text = self.out + self.summary_text() + json.dumps(self.gh.issue_comments())
+        for secret in (TOKEN, "query-secret", "Authorization", "Bearer", "private", "?access"):
+            self.assertNotIn(secret, text)
+
+    def run_broken(self, broken, exc):
+        """Raise exc in the transport, as urllib does, for the calls that broken(method, path, data) picks."""
+        fake = self.gh
+
+        def http(method, url, headers, body=None):
+            if broken(method, url.split("api.github.com", 1)[1], json.loads(body.decode("utf-8")) if body else None):
+                raise exc
+            return fake(method, url, headers, body)
+
+        self.gh = http
+        try:
+            return self.run_it()
+        finally:
+            self.gh = fake
+
+    def test_read_failure_with_no_status_and_no_merge_does_not_claim_a_merge(self):
+        self.gh.add_pr(1, ["src/a.py"])
+        self.gh.link(5, [issue_node(8)])
+        exc = urllib.error.URLError(TimeoutError(self.SECRET_TEXT))
+        rc = self.run_broken(lambda m, path, data: path == "/graphql" or path.startswith("/repos/%s/pulls/1" % REPO), exc)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.merge_result(1), "read_failed")
+        self.assertIn("review-loop-auto-merge: pr=1 read_failed status=none error=URLError/TimeoutError\n", self.out)
+        self.assertIn("review-loop-issue-close: pr=- issue=- read_failed:none error=URLError/TimeoutError\n", self.out)
+        self.assertIn(" merged=0 ", self.out)
+        self.assertIn(" read_errors=1 ", self.out)
+        (note,) = self.annotations()
+        self.assertIn("1 read(s) of merged PRs and their linked issues failed", note)
+        for text in (self.out, self.summary_text()):
+            self.assertNotIn("merge itself succeeded", text)
+            self.assertNotIn("after the merge", text)
+        self.assertEqual(self.gh.writes(), [])
+        self.assert_nothing_leaks()
+
+    def test_close_failure_with_no_status_names_the_class_and_keeps_the_merge_claim(self):
+        self.gate_merge_with_issue()
+        rc = self.run_broken(lambda m, path, data: m == "PATCH", ConnectionResetError(self.SECRET_TEXT))
+        self.assertEqual(rc, 0)
+        self.assert_merge_stands(1)
+        self.assertIn("pr=1 issue=7 failed:none error=ConnectionResetError\n", self.out)
+        self.assertEqual(len(self.annotations()), 1)
+        self.assertEqual(self.gh.issues[7], "OPEN")
+        self.assert_nothing_leaks()
+
+    def test_a_read_failure_and_a_close_failure_get_one_annotation_each(self):
+        self.gate_merge_with_issue()
+        self.gh.close_code = 500
+        rc = self.run_broken(lambda m, path, data: path == "/graphql" and "first" in data["variables"] and "closingIssuesReferences" in data["query"],
+                             TimeoutError(self.SECRET_TEXT))
+        self.assertEqual(rc, 0)
+        read, close = self.annotations()
+        self.assertIn("::1 read(s) of merged PRs", read)
+        self.assertNotIn(self.CLAIM, read)
+        self.assertIn("::1 linked-issue step(s) failed after the merge", close)
+        self.assertIn(self.CLAIM, close)
+        self.assertIn("issue_close_warnings=2", self.out)
+        self.assertEqual(self.summary_text().count("> [!WARNING]"), 2)
+        self.assert_nothing_leaks()
+
+    def test_success_has_no_annotation_and_no_error_text(self):
+        self.gate_merge_with_issue()
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(self.merge_result(1), "merged")
+        self.assertEqual(self.gh.issues[7], "CLOSED")
+        self.assertEqual(self.annotations(), [])
+        self.assertNotIn("error=", self.out)
+        self.assertNotIn("WARNING", self.summary_text())
 
     def test_no_token_in_output_or_comment(self):
         self.gate_merge_with_issue()

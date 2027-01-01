@@ -14,11 +14,31 @@ PER_PAGE = 100
 
 
 class ApiError(RuntimeError):
-    """`status` is the HTTP status when the failure was a non-2xx reply, else None."""
+    """`status` is the HTTP status when the failure was a non-2xx reply, else None.
 
-    def __init__(self, message, status=None):
+    `cause` is the class name of the exception that this one replaces (error_name), else None."""
+
+    def __init__(self, message, status=None, cause=None):
         RuntimeError.__init__(self, message)
         self.status = status
+        self.cause = cause
+
+
+def error_name(exc):
+    """Class names only, for the log: str(exc) may echo a URL, a header or request data.
+
+    An ApiError gives the class it replaced. An error that wraps another exception as its `reason`
+    (urllib.error.URLError) gives both, for example URLError/TimeoutError."""
+    if isinstance(exc, ApiError):
+        return exc.cause or type(exc).__name__
+    reason = getattr(exc, "reason", None)
+    name = type(exc).__name__
+    return "%s/%s" % (name, type(reason).__name__) if isinstance(reason, BaseException) else name
+
+
+def error_status(exc):
+    """The HTTP status of an ApiError as text, "none" when there was no HTTP reply to blame."""
+    return str(exc.status) if isinstance(exc, ApiError) and isinstance(exc.status, int) else "none"
 
 
 def _full_sha(value):
