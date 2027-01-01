@@ -305,9 +305,11 @@ def _p1(body):
 
 
 def threads_page(data):
-    """(unresolved Codex P1 threads on this page, next cursor or None), or None when the reply is unusable.
+    """(unresolved Codex P1 threads on this page, unresolved Codex threads of any level, next cursor or None),
+    or None when the reply is unusable.
 
     A page that says hasNextPage without a usable endCursor is unusable: the count would be partial.
+    The any-level count is None when a thread does not say whether it is resolved, or who opened it.
     """
     try:
         conn = data["data"]["repository"]["pullRequest"]["reviewThreads"]
@@ -324,35 +326,41 @@ def threads_page(data):
         cursor = info.get("endCursor")
         if not isinstance(cursor, str) or not cursor:
             return None
-    count = 0
+    p1, total, unclear = 0, 0, False
     for node in nodes:
         if not isinstance(node, dict) or node.get("isResolved") is not False:
+            unclear = unclear or not isinstance(node, dict) or node.get("isResolved") is not True
             continue
         first = ((node.get("comments") or {}).get("nodes") or [None])[0]
-        if isinstance(first, dict) and _is_codex((first.get("author") or {}).get("login")) and _p1(first.get("body")):
-            count += 1
-    return count, cursor
+        login = (first.get("author") or {}).get("login") if isinstance(first, dict) else None
+        unclear = unclear or not isinstance(login, str)
+        if _is_codex(login):
+            total += 1
+            p1 += _p1(first.get("body"))
+    return p1, None if unclear else total, cursor
 
 
-def unresolved_p1_threads(api_post, owner, name, pr, max_pages=MAX_THREAD_PAGES):
-    """Unresolved Codex P1 review threads across every page; None if any page is unusable or pages run out.
+def unresolved_threads(api_post, owner, name, pr, max_pages=MAX_THREAD_PAGES):
+    """(P1, any level): unresolved Codex review threads across every page; (None, None) if any page is
+    unusable or pages run out. The any-level count alone is None when a thread is unclear (threads_page).
 
     None sends p1_open() to its conservative fallback instead of trusting a partial count.
     """
-    total, cursor = 0, None
+    p1, total, cursor = 0, 0, None
     for _ in range(max_pages):
         variables = {"owner": owner, "name": name, "pr": pr, "after": cursor}
         try:
             page = threads_page(api_post("/graphql", {"query": THREADS_QUERY, "variables": variables}))
         except ApiError:
-            return None
+            return None, None
         if page is None:
-            return None
-        count, cursor = page
-        total += count
+            return None, None
+        page_p1, page_total, cursor = page
+        p1 += page_p1
+        total = None if total is None or page_total is None else total + page_total
         if cursor is None:
-            return total
-    return None
+            return p1, total
+    return None, None
 
 
 def p1_open(review_comments, reviews, head, threads_count):
@@ -551,10 +559,10 @@ def gather_pr(api_get, repo, pr, own_workflows=(), api_post=None, read_fix_round
     facts["reviewed"] = facts["reviewed_now"] + history
     facts["reviewed_complete"] = history_complete
     facts["requested_at"] = requested_at(comments)
-    threads = None
+    threads = facts["codex_open"] = None
     if api_post is not None:
         owner, _sep, name = repo.partition("/")
-        threads = unresolved_p1_threads(api_post, owner, name, pr)
+        threads, facts["codex_open"] = unresolved_threads(api_post, owner, name, pr)
     review_comments = paged(api_get, "/repos/%s/pulls/%d/comments" % (repo, pr))
     facts["p1_open"] = p1_open(review_comments, reviews, head, threads)
     files = paged(api_get, "/repos/%s/pulls/%d/files" % (repo, pr))

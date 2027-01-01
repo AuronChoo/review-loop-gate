@@ -16,7 +16,7 @@ import re
 
 from . import body_items, claude_review, model, risk_paths
 from .dependabot_merge import BLOCK_ON_ANY, BLOCK_ON_P1, is_dependabot
-from .marker import FULL_SHA_RE, sha_eq
+from .marker import FULL_SHA_RE, review_failed, sha_eq
 
 SCHEMA = "review-loop-sweep.v1"
 SOURCE = "github-action-review-loop-sweep"
@@ -510,7 +510,7 @@ def _claude_findings_hold(claude, cfg):
 def _mode_candidates(f, now, cfg):
     """_review_candidates for the caller's review_mode. Mode codex (the default) changes nothing.
 
-    Where the Claude review alone may land the PR (mode claude, or either after the wait for Codex), it takes
+    Where the Claude review alone may land the PR (mode claude, or either after the wait for Codex or its failure), it takes
     the place of the Codex marker, so the CI, conflict and landing reminders keep working without Codex.
     While the auto-merge job holds the PR for the Claude review, nothing asks the owner to land it.
     """
@@ -529,9 +529,16 @@ def _mode_candidates(f, now, cfg):
     # Like the auto-merge job: only a completed marker on the head counts for Codex, not a review receipt alone.
     _marker, on_head, status, _in_progress, _done = _head_review(f)
     codex_done = on_head and status == "completed"
-    alone = mode == claude_review.EITHER and why is None and not codex_done and claude_review.waited(f, now, cfg.either_wait_minutes)
+    no_wait = on_head and review_failed(f.get("marker"))  # Codex ended on this head without a review
+    alone = mode == claude_review.EITHER and why is None and not codex_done and (
+        no_wait or claude_review.waited(f, now, cfg.either_wait_minutes))
     if only_claude or alone:
         done = {"commit_sha": f["head_sha"], "status": "completed", "has_unresolved_findings": False}
+        if alone and review_failed(f.get("marker")):
+            # Like the auto-merge job with block_on any (the sweep has no block_on): the open Codex threads
+            # decide. An unread count holds the PR there too, so remind the owner instead of staying silent.
+            # A P1 of the Claude review is more urgent and has its own reminder.
+            done["has_unresolved_findings"] = f.get("codex_open") != 0 and claude["p1"] is not True
         g.update(marker=done if why is None else None, marker_updated_at=claude["at"], reviewed_now=[])
     # While a review of the live head is still missing, that review is part of this head's round. So the other
     # side's review of the head must not use up the cap (round_cap_new_head) and stop the request for it.
@@ -735,6 +742,12 @@ def build_event(f, kind, slot, attempt, age, cfg, repo, dependabot=None, breaker
     claude = f.get("claude") if cfg.review_mode != claude_review.CODEX else None
     if kind == "ready_unmerged" and claude:
         text = _who_reviewed(f, claude, cfg.review_mode) + ", CI green or absent; merge it or say why not"
+    if kind == "findings_unaddressed" and cfg.review_mode == claude_review.EITHER and review_failed(f.get("marker")):
+        count = f.get("codex_open")
+        if count is None:
+            text = "the Codex review failed and its review threads could not be read; check them on the PR"
+        elif count > 0:
+            text = "the Codex review failed and %d of its review threads (any round) are unresolved; fix and resolve each" % count
     if kind == "round_cap_p1" and claude and claude["p1"] is True:
         text += " (a P1 of the Claude review)"
     if kind == "round_cap_reached" and claude and _claude_findings_hold(claude, cfg):

@@ -38,7 +38,7 @@
 - 残留分支清理（可选 job）的 `contents: write` 让 job 能删除分支；只在调用方 repo 内，且没有 secret。只删已合并 PR 的 head 分支，且分支仍指向合并时的 head（原子 `updateRefs`，`beforeOid` 校验），所以合并后再 push 的提交不会丢。故意保留已合并分支的 repo 不要启用，或给这些分支开启 branch protection。
 - 本 repo 自用的 `claude-pr-review.yml` 会检出 PR head，但不执行其中的代码：Claude 只有 `Read`、`Grep`、`Glob`，且限制在 checkout 内。fork PR 不跑；job 不读任何 secret，用 GitHub 的 OIDC 身份换短期 token；写权限只有 `pull-requests: write`（留言）与 `id-token: write`。能向本 repo 推分支的人可以在 PR 里改这个 workflow，所以这项限制防不住有写权限的人。PR 内容可能影响审查意见（见下一条）。
 - `review_mode` 不是 `codex` 时，Claude 的审查成为合并条件，以下风险仍在：
-  - PR 内容可能误导 Claude，使它不报告 P1（prompt injection）。代码注释、文档与 commit message 都来自 PR，都能对 Claude 下提示。`claude` 只靠这一次审查合并；`either` 在 Codex 于 `either_wait_minutes`（默认 60 分钟）内没有审查时也是。`both` 仍需 Codex。L3、CI 与标签的条件不变。
+  - PR 内容可能误导 Claude，使它不报告 P1（prompt injection）。代码注释、文档与 commit message 都来自 PR，都能对 Claude 下提示。`claude` 只靠这一次审查合并；`either` 在 Codex 于 `either_wait_minutes`（默认 60 分钟）内没有审查，或它的标记写明在当前 head 上失败（`status` 为 `failed`，不等）时也是。`both` 仍需 Codex。L3、CI 与标签的条件不变。
   - `claude_block_on` 为 `p1`（`block_on` 为默认的 `p1` 时，不设也是这样）时，Claude 的 P2、P3 不挡合并。严重程度由 Claude 判断，PR 内容可能误导它把 P1 写成 P2。`any` 会挡住每个有发现的结果，但挡不住「没有发现」的误判。Claude 报的 P1 不受这个输入影响；值不合法时不合并。
   - 有 repo 写权限的人可以绕过：例如用同一分支对另一个含恶意 workflow 的 base 开 PR，或删除有 P1 的运行记录。
   - 改了 PR 的 base 之后，同一 head 先前的审查仍然算。Codex 的审查也是这样。
@@ -47,7 +47,7 @@
   - `REVIEW.md` 从 merge base 读，而作者能选分叉点。从较旧的 commit 分叉，就会用较旧的规则审查。
   - 对同一个 head 重跑审查，或关闭再重开 PR，得到「没有 P1」就会清除先前的 P1，不需要改代码。这是设计：误报要能这样清除。但模型每次结果可能不同，反复重跑也可能清除真的 P1。
   - `either` 模式下，Codex 只写在旧 head 的 review 正文里（没有 review thread）的 P1，在新 head 上不计。所以它挡不住「只有 Claude 审过新 head」的合并。Codex 的 P1 review thread 不受影响，解决前一直挡。
-  - `either` 在等满 `either_wait_minutes` 之后可以只凭 Claude 合并。Codex 在合并之后才报告的 P1 不会撤销合并。
+  - `either` 在等满 `either_wait_minutes` 之后可以只凭 Claude 合并；Codex 的标记写明在当前 head 上失败时不等。Codex 在合并之后才报告的 P1 不会撤销合并。
   - `claude` 模式不看 Codex 的 P1。
 
 ## 报告问题

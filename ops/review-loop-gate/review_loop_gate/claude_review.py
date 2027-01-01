@@ -275,6 +275,7 @@ def waited(facts, now, wait_minutes):
     Codex has no run that shows "not started yet", so only time tells that from "Codex is down". The clock
     starts at the latest of: the head push, the PR's creation, the newest Claude run for the head (which
     the same event starts: opened, ready for review, push). An unknown time never counts as waited.
+    There is nothing to wait for when Codex says that it failed on the live head (codex_failed below).
     """
     times = [facts.get("head_pushed_at"), facts.get("created_at"), claude_facts(facts)["since"]]
     if not all(isinstance(t, (int, float)) for t in times + [now]):
@@ -282,8 +283,9 @@ def waited(facts, now, wait_minutes):
     return now - max(times) >= wait_minutes * 60
 
 
-def review_reasons(facts, mode, codex_why, now, wait_minutes):
+def review_reasons(facts, mode, codex_why, now, wait_minutes, codex_failed=False):
     """Why the reviews do not allow a merge; [] when they do. codex_why: None when Codex finished the head.
+    codex_failed: its marker names the live head and has status failed, so either does not wait for it.
 
     The Codex P1 count is a separate condition of the caller (not in mode claude).
     """
@@ -297,7 +299,7 @@ def review_reasons(facts, mode, codex_why, now, wait_minutes):
             out.append(why)  # its P1 may still come, or cannot be read
         elif codex_why is not None and why is not None:
             out += [codex_why, why]
-        elif codex_why is not None and not waited(facts, now, wait_minutes):
+        elif codex_why is not None and not codex_failed and not waited(facts, now, wait_minutes):
             out.append("codex_review_wait")
         return out
     if mode == BOTH and codex_why is not None:

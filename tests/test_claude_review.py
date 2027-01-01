@@ -47,6 +47,12 @@ def codex(**kw):
     return [{"actor": CODEX, "body": tam.marker_body(**kw)}]
 
 
+def failed(sha=HEAD, unresolved=True):
+    """The marker Codex leaves when it did not review, for example over its usage limit: both flags true."""
+    state = {"commit_sha": sha, "status": "failed", "has_any_findings": unresolved, "has_unresolved_findings": unresolved}
+    return [{"actor": CODEX, "body": "<!-- codex-review-state:v1 %s -->" % json.dumps({"code_review": state})}]
+
+
 CODEX_STATES = {  # name -> (comments, codex-mode reason)
     "done": (codex(), None),
     "running": (codex(status="in_progress"), "codex_review_in_progress"),
@@ -91,7 +97,7 @@ class Modes(unittest.TestCase):
                 "codex": codex_ok,
                 "both": codex_ok and claude_ok,
                 "claude": claude_ok,
-                "either": k not in ("p1", "running", "unknown") and (codex_ok or (claude_ok and waited)),
+                "either": k not in ("p1", "running", "unknown") and (codex_ok or (claude_ok and (waited or c == "failed"))),
             }
             for mode, ok in expect.items():
                 self.assertEqual(reasons(f, mode) == [], ok, (mode, c, k, waited, reasons(f, mode)))
@@ -153,7 +159,7 @@ class Either(unittest.TestCase):
             self.assertEqual(reasons(pr("done", k), "either"), [], k)
 
     def test_claude_done_waits_for_codex_and_then_lands(self):
-        for c in ("running", "failed", "stale", "absent"):
+        for c in ("running", "stale", "absent"):
             f = pr(c, "done", pushed=NOW - 60 * M)
             self.assertEqual(reasons(f, "either", now=NOW - 1), ["codex_review_wait"], c)
             self.assertEqual(reasons(f, "either", now=NOW), [], c)
@@ -201,6 +207,71 @@ class Either(unittest.TestCase):
         self.assertEqual(reasons(pr("done", "failed"), "either", block_on="any"), [])
         for c in (codex(sha=OLD, unresolved=True), codex(unresolved=True) * 2):  # a stale marker, two markers
             self.assertIn("unresolved_findings", reasons(pr("absent", pushed=LONG_AGO, comments=c), "either", block_on="any"))
+
+
+class CodexFailed(unittest.TestCase):
+    """A marker with status failed: its finding flags prove nothing, so the open Codex threads decide."""
+
+    def f(self, k="done", comments=None, **kw):
+        return pr("failed", k, **dict(dict(pushed=LONG_AGO, comments=failed() if comments is None else comments), **kw))
+
+    def why(self, mode="either", **kw):
+        return reasons(self.f(**kw), mode, block_on="any")
+
+    def test_no_open_thread_lands_on_the_claude_review(self):
+        for sha, flag in itertools.product((HEAD, OLD), (True, False)):
+            self.assertEqual(self.why(comments=failed(sha, flag)), [], (sha, flag))
+
+    def test_an_open_thread_of_any_level_blocks_whatever_the_flag_says(self):
+        for sha, flag in itertools.product((HEAD, OLD), (True, False)):
+            self.assertEqual(self.why(comments=failed(sha, flag), codex_open=1), ["unresolved_findings"], (sha, flag))
+
+    def test_unread_threads_block(self):
+        for bad in (None, "0", False, -1):
+            self.assertEqual(self.why(codex_open=bad), ["codex_findings_unknown"], bad)
+
+    def test_a_failure_on_the_live_head_does_not_wait(self):
+        for block_on, pushed in itertools.product(("p1", "any"), (PUSHED, NOW, None)):
+            self.assertEqual(reasons(self.f(pushed=pushed), "either", block_on=block_on), [], (block_on, pushed))
+        self.assertEqual(self.why(pushed=PUSHED, codex_open=1), ["unresolved_findings"])
+        self.assertEqual(self.why(pushed=PUSHED, codex_open=None), ["codex_findings_unknown"])
+        self.assertEqual(self.why(pushed=PUSHED, p1_open=1, codex_open=1), ["unresolved_p1", "unresolved_findings"])
+
+    def test_everything_else_still_waits(self):
+        other = failed()
+        other[0]["body"] = other[0]["body"].replace('"failed"', '"error"')
+        for c in (failed(OLD), other, [], codex(status="in_progress"), codex(sha=OLD), failed() * 2):
+            self.assertIn("codex_review_wait", self.why(pushed=PUSHED, comments=c), c)
+
+    def test_without_the_wait_the_claude_review_must_still_be_finished_and_clean(self):
+        for k, want in (("p1", ["claude_unresolved_p1"]), ("running", ["claude_review_in_progress"]),
+                        ("unknown", ["claude_review_unknown", "review_rounds_unknown"]),
+                        ("failed", ["codex_review_in_progress", "claude_review_failed"]),
+                        ("missing", ["codex_review_in_progress", "no_claude_review"]),
+                        ("untrusted", ["codex_review_in_progress", "claude_review_untrusted"])):
+            self.assertEqual(reasons(self.f(k, pushed=PUSHED), "either"), want, k)
+
+    def test_the_claude_review_still_decides(self):
+        for k, want in (("p1", "claude_unresolved_p1"), ("minor", "claude_unresolved_findings"), ("running", "claude_review_in_progress"),
+                        ("failed", "claude_review_failed"), ("missing", "no_claude_review"), ("untrusted", "claude_review_untrusted"),
+                        ("unknown", "claude_review_unknown")):
+            self.assertIn(want, self.why(k=k), k)
+
+    def test_the_flag_of_every_other_status_still_counts(self):
+        for status in ("completed", "in_progress", "error", "cancelled"):
+            c = failed()
+            c[0]["body"] = c[0]["body"].replace('"failed"', '"%s"' % status)
+            self.assertEqual(self.why(comments=c), ["unresolved_findings"], status)
+
+    def test_the_other_modes_do_not_change(self):
+        for count in (0, 1, None):
+            for mode in ("codex", "both"):
+                self.assertEqual(self.why(mode, codex_open=count), ["codex_review_in_progress", "unresolved_findings"], (mode, count))
+            self.assertEqual(self.why("claude", codex_open=count), [], count)
+
+    def test_block_on_p1_does_not_read_the_count(self):
+        for count in (0, 1, None):
+            self.assertEqual(reasons(self.f(codex_open=count), "either"), [], count)
 
 
 class ClaudeBlockOn(unittest.TestCase):
@@ -512,6 +583,17 @@ class AutoMergeEndToEnd(unittest.TestCase):
         self.assertIn("review mode: `either`; Codex review: not completed on this head", text)
         self.assertIn("Claude review: completed on this head, no P1", text)
 
+    def test_a_failed_codex_review_from_the_api_to_the_merge(self):
+        comments = [{"user": {"login": CODEX}, "node_id": "IC_1", "body": failed()[0]["body"],
+                     "created_at": iso(PUSHED), "updated_at": iso(PUSHED)}]
+        p2 = tsw.gql_thread(False, tsw.CODEX_GQL, "![P2 Badge](x)")
+        kw = dict(now=NOW, REVIEW_LOOP_BLOCK_ON="any")  # inside the wait for Codex
+        for threads, want in (([p2], "skip:unresolved_findings"), (None, "skip:codex_findings_unknown"),
+                              ([dict(p2, isResolved=True)], "merged")):
+            self.add([run()], {1: [job()]}, comments=comments)
+            self.gh.threads = threads
+            self.assertEqual(self.result("either", **kw), want)
+
     def test_a_forged_comment_or_check_does_not_replace_a_review(self):
         forged = [{"user": {"login": "github-actions[bot]"}, "node_id": "IC_f", "body": "<!-- claude-pr-review-trial -->\n## P1 0 head `%s`" % HEAD}]
         self.add([], {}, comments=forged)
@@ -656,10 +738,32 @@ class SweepModes(unittest.TestCase):
                            ("either", ["ready_unmerged"]), ("claude", ["ready_unmerged"])):
             self.assertEqual(self.types(f, mode), want, mode)
 
+    def test_codex_failed_says_what_is_known_and_a_claude_p1_goes_first(self):
+        c, m = tsw.cfg(review_mode="either"), dict(tsw.marker(unresolved=True), status="failed")
+        for count, words in ((None, "could not be read"), (2, "2 of its review threads")):
+            f = self.f(codex_done=False, marker=m, codex_open=count)
+            self.assertIn(words, tsw.planned(f, c)["summary"])
+            f["claude"] = claude(findings=cr.P1, at=NOW - 5 * H, since=NOW - 6 * H, commits=[tsw.HEAD])
+            self.assertEqual(tsw.types(f, c), ["claude_p1_open"], count)
+        done = self.f(marker=tsw.marker(unresolved=True), codex_open=1)
+        self.assertIn(sweep.SUMMARY["findings_unaddressed"], tsw.planned(done, c)["summary"])
+
     def test_codex_absent_without_the_split_review_list(self):
         f = self.f(codex_done=False)
         del f["reviewed_now"]
         self.assertEqual(self.types(f, "both"), ["codex_request", "codex_unresponsive"])
+
+    def test_codex_failed_with_open_or_unread_threads(self):
+        for count, want in ((0, ["ready_unmerged"]), (1, ["findings_unaddressed"]), (None, ["findings_unaddressed"])):
+            f = self.f(codex_done=False, marker=dict(tsw.marker(unresolved=True), status="failed"), codex_open=count)
+            self.assertEqual(self.types(f, "either"), want, count)
+            self.assertEqual(self.types(f, "both"), ["codex_request", "codex_unresponsive"], count)
+
+    def test_codex_failed_on_the_live_head_is_ready_without_the_wait(self):
+        c = tsw.cfg(review_mode="either", either_wait_minutes="1440")
+        for sha, want in ((tsw.HEAD, ["ready_unmerged"]), (tsw.OLD, ["codex_request", "codex_unresponsive"])):
+            f = self.f(codex_done=False, marker=dict(tsw.marker(sha), status="failed"), codex_open=0)
+            self.assertEqual(tsw.types(f, c), want, sha)
 
     def test_a_codex_receipt_without_a_marker_does_not_stop_the_claude_fallback(self):
         f = self.f(marker=None, marker_updated_at=None)  # reviewed_now still has the head

@@ -23,7 +23,7 @@ With the caller's l0/l1/l2_paths allowlists set, the tier is the highest over th
 file on no list is L3, and a risk:Lx label can only raise the tier (sweep.tier_of).
 
 Input is the facts dict of sweep_facts.gather_pr (github_facts.gather_facts plus mergeable, labels,
-body, files, previous_files, p1_open, reviewed, reviewed_complete).
+body, files, previous_files, p1_open, codex_open, reviewed, reviewed_complete).
 
 Review rounds are the distinct commits in `reviewed`. They gate the merge only when `reviewed_complete`
 is True (sweep_facts.marker_history read the whole edit history of the Codex summary comment);
@@ -38,7 +38,7 @@ import re
 
 from . import body_items, claude_review, model, risk_paths
 from .dependabot_merge import BLOCK_ON_ANY, BLOCK_ON_P1, is_dependabot, parse_block_on
-from .marker import CODEX_LOGIN, FULL_SHA_RE, MARKER, parse_review_state, sha_eq
+from .marker import CODEX_LOGIN, FULL_SHA_RE, MARKER, parse_review_state, review_failed, sha_eq
 from .sweep import tier_of
 
 MERGE = "merge"
@@ -84,6 +84,7 @@ REASONS = frozenset(
         "p1_unknown",
         "unresolved_p1",
         "unresolved_findings",
+        "codex_findings_unknown",
         "merge_conflict",
         "mergeability_unknown",
         "base_overlap",
@@ -255,6 +256,14 @@ def _any_findings(f, cfg, marker, codex_why):
     """The findings below P1 that block: of Codex with block_on any, of Claude with claude_block_on any."""
     mode, out = cfg.review_mode, []
     flag = marker.get("has_unresolved_findings") if marker is not None else None
+    if cfg.block_on == BLOCK_ON_ANY and mode == claude_review.EITHER and review_failed(marker):
+        # The flag of a failed review proves nothing, true or false. The open Codex threads of every round
+        # and level decide instead; a count that could not be read blocks.
+        count = f.get("codex_open")
+        known = isinstance(count, int) and not isinstance(count, bool) and count >= 0
+        if not known:
+            out.append("codex_findings_unknown")
+        flag = known and count > 0
     # either: a head that Codex did not finish may land on the Claude review. A known open finding still
     # blocks, and so do several markers: any of them may have one.
     silent = mode == claude_review.EITHER and codex_why not in (None, "ambiguous_marker") and flag is not True
@@ -312,7 +321,8 @@ def evaluate(facts, cfg, now=None):
             codex_why = "codex_review_stale_head"
         elif marker.get("status") != "completed":
             codex_why = "codex_review_in_progress"
-    reasons.extend(claude_review.review_reasons(f, mode, codex_why, now, cfg.either_wait_minutes))
+    codex_failed = review_failed(marker) and codex_why != "codex_review_stale_head"
+    reasons.extend(claude_review.review_reasons(f, mode, codex_why, now, cfg.either_wait_minutes, codex_failed))
     reviewed, rounds_complete = claude_review.rounds(f, mode)
     rounds, cap = _rounds(reviewed), ROUND_CAPS[pr_tier]
     if rounds > cap:
